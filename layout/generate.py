@@ -11,8 +11,9 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     imatrix-free floor; class B, every weight whose ne0 is not a multiple of 256
     (embeddings included), pinned to the type the ftype's own dry run fell back
     to, which is exactly what the built-in heuristic would have chosen, so the
-    map is byte-neutral there; class C, every tiny body tensor (under
-    TINY_PARAMS parameters), pinned to f32. All three classes stay out of the
+    map is byte-neutral there; class C, every tiny body tensor (at or under
+    TINY_PARAMS parameters, or under TINY_SHARE of the body's parameters),
+    pinned to f32. All three classes stay out of the
     body solve and out of the embedding rule, and pins are the first lines of
     the file: in llama-quantize the first matching pattern wins.
   * the embedding rule: each embedding-class tensor (token_embd / output /
@@ -66,9 +67,13 @@ EMBD = {"token_embd.weight", "output.weight", "per_layer_token_embd.weight"}
 # blocks the same way, and the map's line agrees with it so the map alone reproduces the file
 BLOCK_PIN_TYPE = "q4_0"
 SRC_TYPES = {"bf16", "f16", "f32"}
-# a body tensor below this many parameters costs at most 1 MiB at f32, so it is kept at
-# full precision instead of being solved like a real weight
+# a body tensor at or under this many parameters, or under this share of the body's own
+# parameter count, is kept at full precision instead of being solved like a real weight: the
+# absolute term costs at most 1 MiB per tensor at f32, the share term at most 4 bytes times
+# one-millionth of the body, so the floor keeps separating structural tensors from real
+# projections as models grow without the cost growing with them
 TINY_PARAMS = 1 << 18
+TINY_SHARE = 1e-6
 
 # ftype -> (base tensor type, family). Beware llama-quantize's naming: ftype iq2_s produces
 # IQ2_XS tensors, iq2_m produces IQ2_S, iq3_xs/iq3_m produce IQ3_S.
@@ -81,10 +86,10 @@ FTYPES = {
     "q4_k_s": ("q4_k", "k"), "q4_k_m": ("q4_k", "k"),
     "q5_k_s": ("q5_k", "k"), "q5_k_m": ("q5_k", "k"), "q6_k": ("q6_k", "k"),
     "iq4_xs": ("iq4_xs", "iq"), "iq4_nl": ("iq4_nl", "iq"),
-    # the virtual tier-L rungs: llama-quantize has no such ftype — the dry run and the
-    # quantize command use the base ftype the caller resolves (Q4_K_M / Q6_K), and the map
-    # covers every body tensor, so that ftype only sets the pins' fallback types
-    "q4_k_l": ("q4_k", "k"), "q6_k_l": ("q6_k", "k"),
+    # the virtual rungs: llama-quantize has no such ftype — the dry run and the quantize
+    # command use the base ftype the caller resolves (Q4_K_M / Q6_K), and the map covers
+    # every body tensor, so that ftype only sets the pins' fallback types
+    "q6_k_s": ("q6_k", "k"), "q4_k_l": ("q4_k", "k"), "q6_k_l": ("q6_k", "k"),
 }
 # every ftype is the same recipe — a share rung (`ident`): the embedding class placed by the
 # share rule, the body solved at the tier's minimum base share of body bytes with no byte
@@ -95,10 +100,10 @@ BODY_TYPES = {"iq4_nl": ["iq4_nl", "q5_k", "q6_k", "q8_0"]}  # keep IQ4_NL files
 # with a few choice bumps", L several high-value bumps, M in between; the rung is that share
 # and nothing else — there is no byte budget, and the bitrate is reported, not targeted.
 TIER_SHARE = {"S": 0.90, "M": 0.70, "L": 0.50}
-TIER_S = {"q3_k_s", "q4_k_s", "q2_k_s", "q5_k_s", "q6_k", "iq3_xs", "iq2_xs", "iq4_xs"}
+TIER_S = {"q3_k_s", "q4_k_s", "q2_k_s", "q5_k_s", "q6_k_s", "iq3_xs", "iq2_xs", "iq4_xs"}
 TIER_L = {"q3_k_l", "iq3_m", "q4_k_l", "q6_k_l"}
-# every other share ftype (q3_k_m, q4_k_m, q2_k, q5_k_m, iq3_s, iq3_xxs, iq2_s, iq2_m,
-# iq2_xxs, iq4_nl, iq1_s, iq1_m) is tier M
+# every other share ftype (q3_k_m, q4_k_m, q2_k, q5_k_m, q6_k, iq3_s, iq3_xxs, iq2_s,
+# iq2_m, iq2_xxs, iq4_nl, iq1_s, iq1_m) is tier M
 
 # the embedding-class thresholds, as a share of the predicted file: at or below EMBD_LO a
 # table is cheap enough to keep at q8_0, at or above EMBD_HI it dominates the file and stays
@@ -306,10 +311,11 @@ def find_pins(inv_q8, covered: set[str], mtp_blocks: Iterable[int] = ()) -> Pins
     (`mtp_blocks`) is pinned to BLOCK_PIN_TYPE and every other class-A pin — a single tensor, or a
     whole block not detected as MTP — to the ftype's imatrix-free floor (resolved per ftype by
     build_map). Class B — a row width
-    that is not a multiple of 256, embeddings included; no K/IQ type applies to them at all, so
-    they carry the type the ftype's own dry run fell back to (filled in per ftype by build_map).
-    Class C — a body tensor under TINY_PARAMS parameters; structurally sensitive and trivially
-    cheap, so it is kept at f32.
+    that is not a multiple of 256, covered or not, embeddings included; no K/IQ type applies to
+    them at all, so they carry the type the ftype's own dry run fell back to (filled in per ftype
+    by build_map).
+    Class C — a body tensor at or under TINY_PARAMS parameters, or under TINY_SHARE of the
+    body's own parameter count; structurally sensitive and trivially cheap, so it is kept at f32.
     """
     mtp = frozenset(int(b) for b in mtp_blocks)
     quant = [t for t in inv_q8 if t["src"] in SRC_TYPES and t["type"] != t["src"]]
@@ -319,6 +325,7 @@ def find_pins(inv_q8, covered: set[str], mtp_blocks: Iterable[int] = ()) -> Pins
         m = re.match(r"blk\.(\d+)\.", t["name"])
         if m:
             by_block[int(m.group(1))].append(t["name"])
+    ne0_of = {t["name"]: t["ne0"] for t in quant}
     pins, done, why = [], set(), {}
     for n in missing:
         m = re.match(r"blk\.(\d+)\.", n)
@@ -326,25 +333,34 @@ def find_pins(inv_q8, covered: set[str], mtp_blocks: Iterable[int] = ()) -> Pins
             b = int(m.group(1))
             if all(x in missing for x in by_block[b]):
                 if b not in done:
-                    pins.append(f"^blk\\.{b}\\."); done.add(b)
+                    pins.append(f"^blk\\.{b}\\.")
+                    done.add(b)
                     why[pins[-1]] = ("MTP block without imatrix data" if b in mtp
                                      else "block without imatrix data")
                 continue
-        pins.append("^" + n.replace(".", "\\.") + "$"); why[pins[-1]] = "no imatrix data"
+        # a name that is also not 256-wide is class B, not class A: a 256-block floor type
+        # cannot apply to it at all
+        if ne0_of[n] % 256:
+            continue
+        pins.append("^" + n.replace(".", "\\.") + "$")
+        why[pins[-1]] = "no imatrix data"
     shape_pins = {}
     for t in quant:
-        if t["ne0"] % 256 and t["name"] not in missing:
+        if t["ne0"] % 256:
             p = "^" + t["name"].replace(".", "\\.") + "$"
             pins.append(p)
             why[p] = (f"ne0={t['ne0']} not a multiple of 256"
+                      + (", no imatrix data" if t["name"] in missing else "")
                       + (" (embedding: excluded from the embedding rule)" if t["name"] in EMBD else ""))
             shape_pins[p] = t["name"]
+    body_params = sum(t["ne0"] * t["rows"] for t in quant if re.match(r"blk\.(\d+)\.", t["name"]))
     fixed_pins = {}
     for t in quant:
         name = t["name"]
         params = t["ne0"] * t["rows"]
         m = re.match(r"blk\.(\d+)\.", name)
-        if not m or params >= TINY_PARAMS or name in missing or int(m.group(1)) in done:
+        if (not m or (params > TINY_PARAMS and params >= TINY_SHARE * body_params)
+                or name in missing or int(m.group(1)) in done):
             continue
         p = "^" + name.replace(".", "\\.") + "$"
         if p in shape_pins:
@@ -369,7 +385,8 @@ def annotate(inv, pin_res):
         t["kind"] = t["layer"] = t["lk"] = None
         m = re.match(r"blk\.(\d+)\.(.+)\.weight$", t["name"])
         if m:
-            t["layer"] = int(m.group(1)); t["kind"] = m.group(2)
+            t["layer"] = int(m.group(1))
+            t["kind"] = m.group(2)
             if hybrid:
                 t["lk"] = "gdn" if t["layer"] in blocks_ssm else "attn"
         elif t["name"] in EMBD:
@@ -441,7 +458,11 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     # budget entirely, and the body is solved for every model class
     recipe = "ident"
     rung_share = TIER_SHARE[tier_of(ft)]
-    n_layer = 1 + max(t["layer"] for t in inv if t["layer"] is not None and t["quant"] and not t["pinned"])
+    body_layers = [t["layer"] for t in inv if t["layer"] is not None and t["quant"] and not t["pinned"]]
+    if not body_layers:
+        raise LayoutError(f"{ft}: no unpinned quantizable body tensor to solve — every block is "
+                          f"pinned or the inventory has no body")
+    n_layer = 1 + max(body_layers)
 
     # class-C tensor name -> its pin line's type, for the byte prediction
     fixed_names = {}
@@ -564,7 +585,9 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         rx = re.compile(p)
         for t in inv:
             if t["quant"] and rx.search(t["name"]):
-                pin_type[t["name"]] = ty
+                # a shape (or fixed) pin's own line wins over the block pattern it sits in:
+                # that line is what the file will carry for the tensor
+                pin_type.setdefault(t["name"], ty)
     file_bytes_pred, total_params = 0, 0
     for t in inv:
         total_params += t["ne0"] * t["rows"]

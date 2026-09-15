@@ -88,7 +88,8 @@ def solve(items, budget):
         for name, opts in items:
             best = min(opts, key=lambda o: o[1] + lmb * o[2])
             choice[name] = best
-            tot_b += best[2]; tot_d += best[1]
+            tot_b += best[2]
+            tot_d += best[1]
         return choice, tot_b, tot_d
 
     lo, hi = 0.0, 1.0
@@ -192,7 +193,8 @@ def solve_majority(items, budget, base, frac):
         for name in body:
             c = cur[name]
             for o in opts_by[name]:
-                db = o[2] - c[2]; dd = c[1] - o[1]
+                db = o[2] - c[2]
+                dd = c[1] - o[1]
                 if db <= 0 or db > slack or dd <= 0:
                     continue
                 r = dd / db
@@ -201,7 +203,8 @@ def solve_majority(items, budget, base, frac):
         if best is None:
             break
         _, name, o = best
-        prev = cur[name]; cur[name] = o
+        prev = cur[name]
+        cur[name] = o
         if stats(cur)[1] < frac:
             cur[name] = prev
             opts_by[name] = [x for x in opts_by[name] if x is not o]
