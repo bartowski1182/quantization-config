@@ -52,6 +52,7 @@ from typing import Iterable, NamedTuple
 from . import LayoutError
 from .solver import (
     ALL_TYPES,
+    EMBD_KINDS,
     IQ_TYPES,
     K_TYPES,
     NO_IMATRIX_OK,
@@ -61,12 +62,24 @@ from .solver import (
     tensor_bytes,
 )
 
-EMBD = {"token_embd.weight", "output.weight", "per_layer_token_embd.weight"}
+# the embedding-class names have one definition, solver.EMBD_KINDS, which is also what
+# solve_majority uses to decide what is body
+EMBD = {k + ".weight" for k in EMBD_KINDS}
 # the recipe for a draft-only MTP/NextN block: a block is MTP because the model's MTP
 # detection said so, never because of the pin's shape. The quantize command line pins those
 # blocks the same way, and the map's line agrees with it so the map alone reproduces the file
 BLOCK_PIN_TYPE = "q4_0"
 SRC_TYPES = {"bf16", "f16", "f32"}
+
+
+def quantizable(t) -> bool:
+    """True for a tensor the dry run quantized or promoted: a source dtype that
+    came out as something other than itself and not at half precision. bf16
+    converted to f16 for a shape no block type fits is copied through — neither
+    pinned nor solved; a promotion to f32 stays a class-C candidate as before."""
+    return t["src"] in SRC_TYPES and t["type"] != t["src"] and t["type"] not in ("f16", "bf16")
+
+
 # a body tensor at or under this many parameters, or under this share of the body's own
 # parameter count, is kept at full precision instead of being solved like a real weight: the
 # absolute term costs at most 1 MiB per tensor at f32, the share term at most 4 bytes times
@@ -318,7 +331,7 @@ def find_pins(inv_q8, covered: set[str], mtp_blocks: Iterable[int] = ()) -> Pins
     body's own parameter count; structurally sensitive and trivially cheap, so it is kept at f32.
     """
     mtp = frozenset(int(b) for b in mtp_blocks)
-    quant = [t for t in inv_q8 if t["src"] in SRC_TYPES and t["type"] != t["src"]]
+    quant = [t for t in inv_q8 if quantizable(t)]
     missing = [t["name"] for t in quant if t["name"] not in covered and t["name"] not in EMBD]
     by_block = defaultdict(list)
     for t in quant:
@@ -377,11 +390,11 @@ def annotate(inv, pin_res):
     # (Qwen's GDN blocks carry attn_qkv, Ling's KDA blocks carry attn_q)
     blocks_ssm = {int(m.group(1)) for t in inv for m in [re.match(r"blk\.(\d+)\.ssm_", t["name"])] if m}
     blocks_body = {int(m.group(1)) for t in inv for m in [re.match(r"blk\.(\d+)\.", t["name"])]
-                   if m and t["src"] in SRC_TYPES and t["type"] != t["src"] and not any(p.search(t["name"]) for p in pin_res)}
+                   if m and quantizable(t) and not any(p.search(t["name"]) for p in pin_res)}
     hybrid = any(b in blocks_ssm for b in blocks_body) and any(b not in blocks_ssm for b in blocks_body)
     for t in inv:
         t["pinned"] = any(p.search(t["name"]) for p in pin_res)
-        t["quant"] = t["src"] in SRC_TYPES and t["type"] != t["src"]
+        t["quant"] = quantizable(t)
         t["kind"] = t["layer"] = t["lk"] = None
         m = re.match(r"blk\.(\d+)\.(.+)\.weight$", t["name"])
         if m:

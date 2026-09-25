@@ -2,8 +2,8 @@
 
 A port of the research campaign's `layout-search.py` (the parts the map
 generator uses): the ggml block table, the candidate type lists, the
-structural sensitivity prior lookup and the two Lagrangian solvers. The
-damage model is additive:
+structural sensitivity prior lookup and the Lagrangian solver
+`solve_majority`. The damage model is additive:
 
     damage(layout) = sum_i  s_i * r(t_i)
 
@@ -77,59 +77,6 @@ def prior_value(prior, kind_prior, t, n_layer):
     # table is a second fit and must not move any other class's maps
     vals = sorted(v for k, v in prior.items() if k[0] is not None and k[0] != "dense")
     return vals[len(vals) // 2]
-
-
-def solve(items, budget):
-    """items: list of (name, [(type, damage, bytes), ...]) — options sorted by bytes asc.
-    Returns {name: type}."""
-    def pick(lmb):
-        choice = {}
-        tot_b = tot_d = 0.0
-        for name, opts in items:
-            best = min(opts, key=lambda o: o[1] + lmb * o[2])
-            choice[name] = best
-            tot_b += best[2]
-            tot_d += best[1]
-        return choice, tot_b, tot_d
-
-    lo, hi = 0.0, 1.0
-    c, b, _ = pick(hi)
-    while b > budget:
-        hi *= 4
-        c, b, _ = pick(hi)
-        if hi > 1e12:
-            break
-    c0, b0, _ = pick(lo)
-    if b0 <= budget:
-        return {n: o[0] for n, o in c0.items()}
-    for _ in range(80):
-        mid = (lo + hi) / 2
-        c, b, _ = pick(mid)
-        if b <= budget:
-            hi = mid
-        else:
-            lo = mid
-    choice, tot_b, _ = pick(hi)
-    # greedy fill of the slack: best damage reduction per extra byte that fits
-    opts_by = dict(items)
-    while True:
-        slack = budget - tot_b
-        best = None
-        for name, cur in choice.items():
-            for o in opts_by[name]:
-                db = o[2] - cur[2]
-                dd = cur[1] - o[1]
-                if db <= 0 or db > slack or dd <= 0:
-                    continue
-                ratio = dd / db
-                if best is None or ratio > best[0]:
-                    best = (ratio, name, o)
-        if best is None:
-            break
-        _, name, o = best
-        tot_b += o[2] - choice[name][2]
-        choice[name] = o
-    return {n: o[0] for n, o in choice.items()}
 
 
 def solve_majority(items, budget, base, frac):
