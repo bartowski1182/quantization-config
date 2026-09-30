@@ -598,8 +598,12 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         rx = re.compile(p)
         for t in inv:
             if t["quant"] and rx.search(t["name"]):
-                # a shape (or fixed) pin's own line wins over the block pattern it sits in:
-                # that line is what the file will carry for the tensor
+                # a shape-pinned tensor inside a class-A block: llama-quantize applies the
+                # block line (the first matching pattern wins, and the block lines come
+                # first) and demotes its type through the fallback table for a tensor that
+                # is not 256-wide — which is what the ftype's dry run, run with that block
+                # pin, recorded and the shape line repeats. So the shape line's type is
+                # what the file carries. A tiny (class-C) pin never sits in a pinned block.
                 pin_type.setdefault(t["name"], ty)
     file_bytes_pred, total_params = 0, 0
     for t in inv:

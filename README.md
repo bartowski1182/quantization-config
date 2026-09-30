@@ -73,19 +73,19 @@ The service does this per quant:
 
 ```
 ./llama-quantize --imatrix <imatrix.gguf> \
-    [--tensor-type ffn=mxfp4] \
     [--tensor-type 'blk[.]<N>[.]=q4_0' once per MTP block N] \
     --tensor-type-file <map.tensor-types.txt> \
     <src.gguf> <dst.gguf> <FTYPE> <threads>
 ```
 
-The two bracketed lines are conditional: `ffn=mxfp4` only for gpt-oss models, and the
-`blk[.]N[.]` pins only for models that have MTP or NextN blocks.
+The bracketed line is conditional: the `blk[.]N[.]` pins appear only for models that
+have MTP or NextN blocks. A gpt-oss model never gets a map — its FFN tensors stay in
+mxfp4 — so no mapped file of one exists.
 
 The rung and the ftype are not always the same name. A rung is a minimum share of body
-bytes held at the base type; an `_L` name is the tier-L rung of its base type, and
-llama-quantize has no such ftype, so `Q4_K_L` is quantized as `Q4_K_M` and `Q6_K_L` as
-`Q6_K` while the map is solved for the `_L` rung. Every other rung uses its own name.
+bytes held at the base type, and three rungs have no llama-quantize ftype of their own:
+`Q4_K_L` is quantized as `Q4_K_M`, and `Q6_K_L` and `Q6_K_S` as `Q6_K`, while the map is
+solved for the named rung. Every other rung uses its own name.
 The `--tensor-type-file` goes last on the command line, after any `--tensor-type`, so
 those earlier rules win where they overlap. There are no
 `--output-tensor-type` or `--token-embedding-type` flags under a map: the map places the
