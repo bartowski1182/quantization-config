@@ -63,16 +63,45 @@ def band(layer, n_layer):
 
 def dense_kind(kind):
     """map MoE kinds onto the dense ffn kinds for the structural prior."""
-    return re.sub(r"^(ffn_(?:down|gate|up))_(?:exps|shexp)$", r"\1", kind)
+    return re.sub(r"^(ffn_(?:down|gate|up|gate_up))_(?:exps|shexp)$", r"\1", kind)
+
+
+# upstream's fused spellings of kinds the prior has cells for: one tensor that is its parts
+# laid side by side. A cell is a per-tensor damage (the body solve prices a tensor at
+# s * r(type) whatever its size), so a fused tensor with no cell of its own is valued at the
+# sum of its parts' cells. Exactly these four; a part is never itself resolved through
+# this table
+FUSED_KINDS = {
+    "ffn_gate_up": ("ffn_gate", "ffn_up"),
+    "attn_qkv_gate": ("attn_qkv", "attn_gate"),
+    "attn_qkv": ("attn_q", "attn_k", "attn_v"),
+    "ssm_beta_alpha": ("ssm_beta", "ssm_alpha"),
+}
+
+
+def _cell(prior, kind_prior, lk, kind, b):
+    """the banded cell, else the kind's own cell, else None."""
+    key = (lk, kind, b)
+    if key in prior:
+        return prior[key]
+    k2 = (lk, kind)
+    if k2 in kind_prior:
+        return kind_prior[k2]
+    return None
 
 
 def prior_value(prior, kind_prior, t, n_layer):
-    key = (t["lk"], dense_kind(t["kind"]), band(t["layer"], n_layer))
-    if key in prior:
-        return prior[key]
-    k2 = (t["lk"], dense_kind(t["kind"]))
-    if k2 in kind_prior:
-        return kind_prior[k2]
+    # layout/coverage.py repeats this chain to report which kinds reach the median fallback
+    # below; a change to it has to be mirrored there
+    lk, kind, b = t["lk"], dense_kind(t["kind"]), band(t["layer"], n_layer)
+    s = _cell(prior, kind_prior, lk, kind, b)
+    if s is not None:
+        return s
+    # a fused kind: the sum of its parts' cells, each by the same two steps under the
+    # tensor's own layer-kind and band — every part or none
+    parts = [_cell(prior, kind_prior, lk, p, b) for p in FUSED_KINDS.get(kind, ())]
+    if parts and None not in parts:
+        return sum(parts)
     # unknown kind: the median of the Qwen-fit attn / gdn cells, for every class — the dense
     # table is a second fit and must not move any other class's maps
     vals = sorted(v for k, v in prior.items() if k[0] is not None and k[0] != "dense")
