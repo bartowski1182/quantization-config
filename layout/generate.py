@@ -33,6 +33,11 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     an IQ ftype (except IQ4_NL, which stays repackable) may also crush below the
     base type, in a two-pass solve: bump-only at the tier's share, then re-solved
     at those bytes with the crush candidates allowed, the share still held.
+  * the expert cap, on a MoE body only and per ftype (EXPERT_CAP; every ftype it
+    does not name is uncapped): a routed expert (`ffn_{down,gate,up,gate_up}_exps`;
+    every `*_shexp` is skeleton) may rise at most N types above the base type, and a
+    minimum share of the routed experts' bytes stays at the base type beside the
+    tier's whole-body share, in both passes of the solve.
 
 Stdlib only and free of I/O beyond reading the packaged prior: the caller runs
 the dry runs and writes the files.
@@ -117,6 +122,38 @@ TIER_S = {"q3_k_s", "q4_k_s", "q2_k_s", "q5_k_s", "q6_k_s", "iq3_xs", "iq2_xs", 
 TIER_L = {"q3_k_l", "iq3_m", "q4_k_l", "q6_k_l"}
 # every other share ftype (q3_k_m, q4_k_m, q2_k, q5_k_m, q6_k, iq3_s, iq3_xxs, iq2_s,
 # iq2_m, iq2_xxs, iq4_nl, iq1_s, iq1_m) is tier M
+
+# the routed experts the expert cap names, cuts and measures, upstream's fused gate+up spelling
+# included; a shared expert (every `*_shexp`, the fused one too) is an ordinary skeleton tensor.
+# Deliberately wider than classify's MoE test, which decides the body class on its own
+EXPERT_KIND = re.compile(r"ffn_(down|gate|up|gate_up)_exps$")
+# the expert cap, on a `moe` body only and inert on every other class, per ftype as
+# (notches, share): a solved routed expert's candidate types above the base type stop at the
+# next `notches` types up (the crush candidates at or below the base type are untouched), and
+# at least `share` of the solved routed experts' chosen bytes sit at the base type, a second
+# constraint beside the tier's whole-body share. Only the ftypes measured capped are here;
+# Q4_K_L takes tier L's measured share beside Q3_K_L and IQ3_M. Every other ftype is uncapped
+# (EXPERT_OFF: no notch cut, no expert share)
+EXPERT_CAP: dict[str, tuple[int, float]] = {
+    "q3_k_m": (1, 0.90), "q4_k_m": (1, 0.90), "q5_k_m": (1, 0.90),
+    "q3_k_l": (1, 0.70), "iq3_m": (1, 0.70), "q4_k_l": (1, 0.70),
+}
+EXPERT_OFF: tuple[int, float | None] = (0, None)
+
+
+class _FromTable:
+    """build_map's default for a cap knob: the value EXPERT_CAP holds for the ftype."""
+
+    def __repr__(self) -> str:
+        return "FROM_TABLE"
+
+
+FROM_TABLE = _FromTable()
+
+
+def expert_cap_of(ftype: str) -> tuple[int, float | None]:
+    """the ftype's (expert_notches, expert_share) from EXPERT_CAP; EXPERT_OFF when uncapped."""
+    return EXPERT_CAP.get(ftype.lower(), EXPERT_OFF)
 
 # the embedding-class thresholds, as a share of the predicted file: at or below EMBD_LO a
 # table is cheap enough to keep at q8_0, at or above EMBD_HI it dominates the file and stays
@@ -421,7 +458,9 @@ def natural(name):
 
 
 def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
-              model: str | None = None, imatrix: str | None = None) -> MapResult:
+              model: str | None = None, imatrix: str | None = None,
+              expert_notches: int | _FromTable = FROM_TABLE,
+              expert_share: float | None | _FromTable = FROM_TABLE) -> MapResult:
     """the map text and metadata for one ftype.
 
     `inv` is the parsed inventory of that ftype's own dry run — for a virtual
@@ -429,12 +468,24 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     command line, so a shape-pinned tensor carries the heuristic's fallback type.
     An `_L` ftype is just another rung: tier L of its base type, its embeddings
     placed by the same share rule as every other rung. `model` and `imatrix` are
-    recorded in the metadata only.
+    recorded in the metadata only. `expert_notches` / `expert_share` are the
+    expert cap's two knobs, each left unset meaning what EXPERT_CAP holds for the
+    ftype; production never passes them. A test or a preview passes them to build
+    any other map — `expert_notches=0, expert_share=None` is the uncapped one.
     """
     ft = ftype.lower()
     if ft not in FTYPES:
         raise LayoutError(f"unsupported ftype {ftype} (legacy/near-lossless types stay on the built-in "
                           f"heuristic): choose from {', '.join(FTYPES)}")
+    table_notches, table_share = expert_cap_of(ft)
+    if isinstance(expert_notches, _FromTable):
+        expert_notches = table_notches
+    if isinstance(expert_share, _FromTable):
+        expert_share = table_share
+    if expert_notches < 0:
+        raise LayoutError(f"expert_notches must be >= 0, got {expert_notches}")
+    if expert_share is not None and not 0.0 < expert_share <= 1.0:
+        raise LayoutError(f"expert_share must be in (0, 1], got {expert_share}")
     if prior is None:
         prior = load_prior()
     pr, kind_prior, r = prior.prior, prior.kind_prior, prior.r
@@ -533,8 +584,18 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     # bump-only (`ident`) unless the rule above applies
     weight_types = (fam_types if auto_crush
                     else [ty for ty in fam_types if bpw(ty) >= bpw(base) - 1e-9])
+    # the expert cap (the ftype's EXPERT_CAP entry): on a `moe` body a solved routed expert's
+    # candidates above the base type stop at the next `expert_notches` types up, the crush
+    # candidates at or below it untouched
+    expert_cap = arch == "moe"
+    expert_types = weight_types
+    if expert_cap and expert_notches:
+        above = sorted((ty for ty in weight_types if bpw(ty) > bpw(base) + 1e-9), key=bpw)
+        expert_types = ([ty for ty in weight_types if bpw(ty) <= bpw(base) + 1e-9]
+                        + above[:expert_notches])
 
     items, info, sens, body_ref, embd_ref, body_params = [], {}, {}, 0, 0, 0
+    expert_names = set()
     for t in inv:
         if not t["quant"] or t["pinned"]:
             continue
@@ -546,7 +607,10 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         elif t["layer"] is not None:
             body_ref += t["bytes"]
             body_params += t["ne0"] * t["rows"]
-            cands = weight_types
+            is_expert = bool(EXPERT_KIND.match(t["kind"]))
+            if is_expert:
+                expert_names.add(name)
+            cands = expert_types if (expert_cap and is_expert) else weight_types
             s = prior_value(pr, kind_prior, t, n_layer)
             sens[name] = s
             opts = [(ty, s * r[ty], tensor_bytes(ty, t["ne0"], t["rows"])) for ty in cands]
@@ -555,6 +619,10 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         info[name] = t
     crush_pass_bytes = None
     frac = rung_share
+    # the expert cap's share: a second constraint over the solved routed experts alone, carried
+    # by both passes of the solve
+    sub = ((expert_names, expert_share)
+           if (expert_cap and expert_share is not None and expert_names) else None)
     # a share rung has no byte target at all: the share cap alone defines it
     budget = float("inf")
     if auto_crush:
@@ -564,11 +632,11 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         bump_items = [(name, opts if name in EMBD
                        else [o for o in opts if bpw(o[0]) >= bpw(base) - 1e-9] or opts)
                       for name, opts in items]
-        pass1 = solve_majority(bump_items, budget, base, frac)
+        pass1 = solve_majority(bump_items, budget, base, frac, sub=sub)
         crush_pass_bytes = sum(next(o[2] for o in opts if o[0] == pass1[name])
                                for name, opts in bump_items)
         budget = crush_pass_bytes
-    choice = solve_majority(items, budget, base, frac)
+    choice = solve_majority(items, budget, base, frac, sub=sub)
     pred = sum(next(o[2] for o in opts if o[0] == choice[name]) for name, opts in items)
     heur = body_ref + embd_ref
 
@@ -589,6 +657,13 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     if bb:
         base_share = sum(b for _, b, ty in bb if ty == base) / sum(b for _, b, _ in bb)
     body_bytes = sum(b for _, b, _ in bb)
+    # the solved routed experts' own base share, measured as body_base_share measures the body
+    expert_base_share = None
+    if arch == "moe" and expert_names:
+        eb = [(b, ty) for name, b, ty in bb if name in expert_names]
+        eb_tot = sum(b for b, _ in eb)
+        if eb_tot:
+            expert_base_share = round(sum(b for b, ty in eb if ty == base) / eb_tot, 3)
     # the whole file at the types this map produces: solved tensors at their choice, pinned
     # ones at their pin line's type, everything else (f32 norms, copied-through) unchanged
     chosen_bytes = {name: next(o[2] for o in opts if o[0] == choice[name]) for name, opts in items}
@@ -614,7 +689,15 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             file_bytes_pred += tensor_bytes(pin_type.get(t["name"], "q8_0"), t["ne0"], t["rows"])
         else:
             file_bytes_pred += t["bytes"]
-    variant = f"shr{rung_share:.2f}" + ("+crush" if auto_crush else "")
+    # the knobs this map was built with: the cap acts only on a `moe` body with a solved routed
+    # expert, and anywhere else the map is the uncapped one and says so, whatever was asked
+    if not (expert_cap and expert_names):
+        expert_notches, expert_share = EXPERT_OFF
+    # X<N> / x<F> carry the knobs applied, as the research label does
+    variant = (f"shr{rung_share:.2f}"
+               + (f"X{expert_notches}" if expert_notches else "")
+               + (f"x{expert_share:.2f}" if expert_share is not None else "")
+               + ("+crush" if auto_crush else ""))
     meta = {"model": model, "imatrix": imatrix, "ftype": ft.upper(), "base_type": base, "family": fam,
             "recipe": recipe + ("+crush" if auto_crush else ""),
             "variant": variant,
@@ -629,6 +712,8 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             "embeddings": embd_meta,
             "bytes": {"heuristic_body+embd": heur, "map_body+embd": pred, "ratio": round(pred / heur, 4) if heur else None,
                       "note": "quantizable, unpinned tensors only; pinned/unquantized tensors are identical in both"},
+            "expert_notches": expert_notches, "expert_share": expert_share,
+            "expert_base_share": expert_base_share,
             "body_base_share": round(base_share, 3) if bb else None,
             "body_bpw": round(8.0 * body_bytes / body_params, 3) if (bb and body_params) else None,
             "body_bpw_heuristic": round(8.0 * body_ref / body_params, 3) if body_params else None,

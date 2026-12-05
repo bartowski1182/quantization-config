@@ -108,22 +108,37 @@ def prior_value(prior, kind_prior, t, n_layer):
     return vals[len(vals) // 2]
 
 
-def solve_majority(items, budget, base, frac):
+# outer bisection steps of the sub-group multiplier (the mu/lam solve runs nested inside
+# each one, so the count trades the sub share's precision against the whole solve's runtime)
+SUB_STEPS = 30
+
+
+def solve_majority(items, budget, base, frac, sub=None):
     """two-multiplier Lagrangian: every tensor picks argmin damage + lam*bytes + mu*bytes*[type != base]
     (embedding items have one fixed option). lam is bisected to meet the byte budget; mu is
     raised until at least `frac` of body bytes sit at `base`. Crushing below base and bumping
     above it are both available, so a crush can fund a bump. Greedy fill of the slack at the end.
 
     `budget` may be float("inf"): nothing exceeds it, lam settles at 0 and the greedy fill
-    spends against an infinite slack, so `frac` is the only bound on the solution."""
+    spends against an infinite slack, so `frac` is the only bound on the solution.
+
+    `sub` is an optional (names, sub_frac) second share constraint: at least `sub_frac` of the
+    chosen bytes of the body items in `names` must sit at `base`, measured exactly as `frac`
+    measures the whole body (a tensor crushed below base counts as off base). It is carried by a
+    third multiplier nu, charged on a `names` item whose type is not `base` and bisected around
+    the mu/lam solve only when that solve falls short of it; the greedy fill rejects any move
+    that breaks either share. With sub=None the solve is the two-multiplier one above."""
     body = [n for n, _ in items if not is_embd_name(n)]
     opts_by = dict(items)
+    sub_names = set(sub[0]) & set(body) if sub else set()
+    sub_frac = sub[1] if sub else 0.0
 
-    def pick(lam, mu):
+    def pick(lam, mu, nu=0.0):
         ch = {}
         for name, opts in items:
             if name in body:
-                ch[name] = min(opts, key=lambda o: o[1] + lam * o[2] + (mu * o[2] if o[0] != base else 0.0))
+                m = (mu + nu) if name in sub_names else mu
+                ch[name] = min(opts, key=lambda o: o[1] + lam * o[2] + (m * o[2] if o[0] != base else 0.0))
             else:
                 ch[name] = opts[0]
         return ch
@@ -134,32 +149,54 @@ def solve_majority(items, budget, base, frac):
         at = sum(ch[n][2] for n in body if ch[n][0] == base)
         return tot, (at / bb if bb else 1.0)
 
-    def solve_lam(mu):
+    def sub_share(ch):
+        sb = sum(ch[n][2] for n in sub_names)
+        sa = sum(ch[n][2] for n in sub_names if ch[n][0] == base)
+        return sa / sb if sb else 1.0
+
+    def solve_lam(mu, nu=0.0):
         lo, hi = 0.0, 1.0
-        while stats(pick(hi, mu))[0] > budget and hi < 1e12:
+        while stats(pick(hi, mu, nu))[0] > budget and hi < 1e12:
             hi *= 4
-        if stats(pick(lo, mu))[0] <= budget:
-            return pick(lo, mu)
+        if stats(pick(lo, mu, nu))[0] <= budget:
+            return pick(lo, mu, nu)
         for _ in range(80):
             mid = (lo + hi) / 2
-            if stats(pick(mid, mu))[0] <= budget:
+            if stats(pick(mid, mu, nu))[0] <= budget:
                 hi = mid
             else:
                 lo = mid
-        return pick(hi, mu)
+        return pick(hi, mu, nu)
 
-    mu_lo, mu_hi = 0.0, 1e-12
-    ch = solve_lam(0.0)
-    if stats(ch)[1] < frac:
-        while stats(solve_lam(mu_hi))[1] < frac and mu_hi < 1e3:
-            mu_hi *= 4
-        for _ in range(60):
-            mid = (mu_lo + mu_hi) / 2
-            if stats(solve_lam(mid))[1] >= frac:
-                mu_hi = mid
+    def solve_mu(nu=0.0):
+        mu_lo, mu_hi = 0.0, 1e-12
+        ch = solve_lam(0.0, nu)
+        if stats(ch)[1] < frac:
+            while stats(solve_lam(mu_hi, nu))[1] < frac and mu_hi < 1e3:
+                mu_hi *= 4
+            for _ in range(60):
+                mid = (mu_lo + mu_hi) / 2
+                if stats(solve_lam(mid, nu))[1] >= frac:
+                    mu_hi = mid
+                else:
+                    mu_lo = mid
+            ch = solve_lam(mu_hi, nu)
+        return ch
+
+    ch = solve_mu()
+    if sub_names and sub_share(ch) < sub_frac:
+        # an unreachable sub share ends on the largest nu tried, the closest solution from
+        # above, exactly as the mu loop's own bound does
+        nu_lo, nu_hi = 0.0, 1e-12
+        while sub_share(solve_mu(nu_hi)) < sub_frac and nu_hi < 1e3:
+            nu_hi *= 4
+        for _ in range(SUB_STEPS):
+            mid = (nu_lo + nu_hi) / 2
+            if sub_share(solve_mu(mid)) >= sub_frac:
+                nu_hi = mid
             else:
-                mu_lo = mid
-        ch = solve_lam(mu_hi)
+                nu_lo = mid
+        ch = solve_mu(nu_hi)
     # greedy fill of the slack, keeping the majority
     cur = dict(ch)
     tot_b = stats(cur)[0]
@@ -181,7 +218,7 @@ def solve_majority(items, budget, base, frac):
         _, name, o = best
         prev = cur[name]
         cur[name] = o
-        if stats(cur)[1] < frac:
+        if stats(cur)[1] < frac or (sub_names and sub_share(cur) < sub_frac):
             cur[name] = prev
             opts_by[name] = [x for x in opts_by[name] if x is not o]
             continue
