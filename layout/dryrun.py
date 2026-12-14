@@ -7,7 +7,8 @@ shape-incompatible tensor to the heuristic's own fallback type.
 
 This module never runs anything — `dry_run_args` builds the argv a caller
 executes inside the pinned image, `parse_inventory` turns the captured output
-into the inventory the generator consumes.
+into the inventory the generator consumes, and `parse_architecture` reads the
+model's GGUF architecture out of the same output.
 """
 from __future__ import annotations
 
@@ -22,6 +23,8 @@ from .solver import BLOCK
 DRY_RE = re.compile(r"^\[ *\d+/ *\d+\] (\S+) +- \[ *(\d+), *(\d+), *(\d+), *(\d+)\], type = *([^,]+), *(.*)$")
 DRY_OLD_TAIL = re.compile(r"\(([^,)]+), *(\d+) bytes\)")
 DRY_NEW_TAIL = re.compile(r"->\s*[\d.]+\s*\w+\s*\((\S+?)\)")
+# the model loader's metadata line: `llama_model_loader: - kv   0:   general.architecture str = qwen4exp`
+DRY_ARCH = re.compile(r"\bgeneral\.architecture\s+str\s+=\s+(\S+)")
 
 
 def type_bytes(ty: str, ne0: int, rows: int, line: str) -> int:
@@ -81,3 +84,14 @@ def parse_inventory(text: str) -> list[dict]:
     if not inv:
         raise LayoutError("could not parse the dry-run inventory")
     return inv
+
+
+def parse_architecture(text: str) -> str | None:
+    """the model's GGUF `general.architecture` as the dry run's loader prints it,
+    None when the output carries no such line.
+
+    The one source of the architecture `build_map` is given: the quantize stage
+    reads it from the q8_0 dry run it stores for a canary map arm, and a replay
+    reads it from that stored text, so both hand the generator the same value."""
+    m = DRY_ARCH.search(text)
+    return m.group(1) if m else None

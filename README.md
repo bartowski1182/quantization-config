@@ -15,8 +15,11 @@ first and arrive here as the next snapshot.
 
 `layout/`, the generator package, stdlib only, with no container and no network:
 
-- `dryrun.py`: the `llama-quantize --dry-run` argv and its output parser
-- `generate.py`: pins, the embedding rule, the body solve, the map text and metadata
+- `dryrun.py`: the `llama-quantize --dry-run` argv and its output parser, which also
+  reads the model's `general.architecture` out of the same output
+- `generate.py`: pins, the embedding rule, the body solve, the gate/up back fill, the bf16
+  hyper-connection lines, the map
+  text and metadata
 - `solver.py`: the type search under a base-share floor and the block/type tables
 - `shape.py`: a body-shape key over a model's tensor list
 - `prior.json`: the frozen cross-model prior the solve is calibrated on
@@ -65,10 +68,13 @@ The service does this per quant:
    pins.class_a_types(<the rung ftype>), threads)`, run in the image, then
    `parse_inventory` again: the ftype's own inventory, which is what the heuristic
    would have produced.
-5. `generate.build_map(<the rung ftype, lower case>, inv, pins, model=..., imatrix=...)`.
-   `result.text` is the map, written as `<file>.tensor-types.txt`; `result.info` is the
-   record written as `<file>.layout.json`, including `generator_key`, `quantize_ftype`
-   and `llama_cpp_version`.
+5. `generate.build_map(<the rung ftype, lower case>, inv, pins, model=..., imatrix=...,
+   architecture=dryrun.parse_architecture(<the q8_0 dry run's text>))`. The architecture
+   is the one the q8_0 dry run of step 1 prints; leaving it out builds a different map
+   wherever the gate/up back fill applies (below). `result.text` is the map, written as
+   `<file>.tensor-types.txt`; `result.info` is the record written as
+   `<file>.layout.json`, including `generator_key`, `quantize_ftype`,
+   `llama_cpp_version` and `gguf_arch`, the architecture the map was built with.
 6. The quantize run:
 
 ```
@@ -86,6 +92,37 @@ The rung and the ftype are not always the same name. A rung is a minimum share o
 bytes held at the base type, and three rungs have no llama-quantize ftype of their own:
 `Q4_K_L` is quantized as `Q4_K_M`, and `Q6_K_L` and `Q6_K_S` as `Q6_K`, while the map is
 solved for the named rung. Every other rung uses its own name.
+
+Two kinds of map may not hold their rung's share: `IQ2_M` on a mixture-of-experts model
+whose architecture is `qwen35moe` or `qwen4exp`, and `Q5_K_M`, `Q6_K_S`, `Q6_K` and
+`Q6_K_L` on a model with the hyper-connection mixers described below. At `IQ2_M` a pass over the finished solve, the
+gate/up back fill, takes the bytes the solve put above the base type on the routed
+`ffn_gate_exps` / `ffn_up_exps`, sets those tensors to the base type and re-spends the
+bytes one IQ type up (`iq2_s` to `iq3_xxs`), a layer's gate and up together, from the
+last layer backwards, stopping at the first layer that does not fit, so the file never
+grows. The record says so: `gateup_back` holds the lift type, the budget, the bytes spent
+and the lifted layers, `body_base_share` and `expert_base_share` are measured off the
+final map and not held at `rung_share`, which stays the rung's share (below it on both
+models the rule was measured on: 0.631 on Qwen4-35B-A3B, 0.615 on Qwen3.6-35B-A3B), and the `variant` label carries `B<N>` for N lifted layers. Every other map
+carries `gateup_back` as null.
+
+At `Q5_K_M`, `Q6_K_S`, `Q6_K` and `Q6_K_L` the hyper-connection mixers of a `qwen4exp`
+model are kept at bf16: every quantizable `blk.N.<kind>.weight` whose kind is
+`hc_attn_up`, `hc_ffn_up`, `hc_attn_down_inject`, `hc_ffn_down_inject`, `hc_attn_down`
+or `hc_ffn_down`, outside the MTP blocks, carries a `bf16` line instead of the type the
+map gave it — the rule is keyed on those kinds, not on the architecture. The solve runs
+with them in it, so every other line is what it would have been; an MTP block's mixers
+keep the block's `q4_0` line, which comes first. The record lists them under `hc_bf16`,
+counts them at bf16 in `file_bytes_pred`, and measures `body_base_share` and `body_bpw`
+over the whole solved body as before — those of these tensors the solve placed at bf16 and
+so off the base type (`hc_bf16_in_body` counts them), a pinned one (a shape pin or a tensor
+without imatrix data) in neither figure, as no pinned tensor is; `body_bpw_heuristic` stays
+the heuristic's own file. The solve still holds the rung's share with these tensors at the
+types it gave them; counted at bf16 the recorded
+`body_base_share` can read under `rung_share` (on Qwen4-35B-A3B: `Q6_K_S` 0.894 against
+0.90, and `Q6_K_L` 0.49957, recorded as 0.5, against 0.50). Every other map carries
+`hc_bf16` as `{}`.
+
 The `--tensor-type-file` goes last on the command line, after any `--tensor-type`, so
 those earlier rules win where they overlap. There are no
 `--output-tensor-type` or `--token-embedding-type` flags under a map: the map places the
@@ -109,6 +146,6 @@ next to the GGUF, and the release README links them.
 
 ## This export
 
-Generator key: 753ae30f5a02573c
+Generator key: b22cd9cd9b4449a8
 
 The method write-up is linked from every release's README.

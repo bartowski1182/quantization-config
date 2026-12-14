@@ -38,6 +38,13 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     every `*_shexp` is skeleton) may rise at most N types above the base type, and a
     minimum share of the routed experts' bytes stays at the base type beside the
     tier's whole-body share, in both passes of the solve.
+  * the gate/up back fill, a pass over the finished solve on a MoE body of a listed
+    GGUF architecture at a listed ftype (GATEUP_BACK_ARCHS / GATEUP_BACK_FTYPES — IQ2_M
+    on qwen35moe and qwen4exp): the bytes the solve put above the base type on the
+    routed gate and up experts are re-spent one IQ notch up from the last layer
+    backwards, so the file never grows and the body's base share is no longer held at
+    the tier's but measured off the final map (below it on both measured models), which
+    the record says. Without an architecture it never acts.
 
 Stdlib only and free of I/O beyond reading the packaged prior: the caller runs
 the dry runs and writes the files.
@@ -154,6 +161,117 @@ FROM_TABLE = _FromTable()
 def expert_cap_of(ftype: str) -> tuple[int, float | None]:
     """the ftype's (expert_notches, expert_share) from EXPERT_CAP; EXPERT_OFF when uncapped."""
     return EXPERT_CAP.get(ftype.lower(), EXPERT_OFF)
+
+
+# the back fill of the routed gate and up experts: on a `moe` body of one of these GGUF
+# architectures at one of these ftypes, a pass over the finished solve takes back the bytes
+# the solve put above the base type on the solved `ffn_gate_exps` / `ffn_up_exps` (never
+# `ffn_down_exps`, the fused `ffn_gate_up_exps`, a `*_shexp` or a pinned tensor), sets each of
+# them above the base type to the base type, and re-spends those bytes one IQ notch up, a
+# layer's gate and up together, from the last layer backwards — stopping at the first layer
+# that does not fit, so the file never grows. The base share of body bytes is then measured
+# off the final map and no longer held at the tier's share — below it on both measured
+# models — which the record says
+GATEUP_BACK_ARCHS = frozenset({"qwen35moe", "qwen4exp"})
+GATEUP_BACK_FTYPES = frozenset({"iq2_m"})
+GATEUP_BACK_KIND = re.compile(r"ffn_(gate|up)_exps$")
+
+
+def gateup_back_applies(ftype: str, body_class: str, architecture: str | None) -> bool:
+    """True when the back fill acts: a `moe` body, a listed architecture, a listed ftype."""
+    return (body_class == "moe" and architecture in GATEUP_BACK_ARCHS
+            and ftype.lower() in GATEUP_BACK_FTYPES)
+
+
+def gateup_back(choice: dict, tensors: dict, base: str) -> dict | None:
+    """the back fill over a finished solve, in place on `choice` (tensor name -> type).
+
+    `tensors` maps each solved gate/up routed expert's name to its inventory entry (with
+    its `layer`, `ne0` and `rows`). The budget is the bytes those tensors hold above
+    `base`; each of them above `base` goes to `base`, and one below it (crushed) keeps its
+    type, funds nothing and is never lifted. Then, from the highest layer down, a layer's
+    tensors at `base` go together to the next IQ type above it while the layer's cost fits
+    in what is left of the budget; the first layer that does not fit ends the fill. A layer
+    whose tensors were all crushed has nothing at `base` to lift: it is passed over and the
+    fill goes on to the layer before it, so the lifted layers can have a gap. Returns
+    the record — the lift type, the budget, the bytes spent and the lifted layers in
+    ascending order — or None when no tensor's type changed.
+    """
+    lift = IQ_TYPES[IQ_TYPES.index(base) + 1]
+    bpw = bits_per_weight
+
+    def nbytes(name, ty):
+        t = tensors[name]
+        return tensor_bytes(ty, t["ne0"], t["rows"])
+
+    before = {name: choice[name] for name in tensors}
+    budget = 0
+    for name in tensors:
+        if bpw(choice[name]) > bpw(base) + 1e-9:
+            budget += nbytes(name, choice[name]) - nbytes(name, base)
+            choice[name] = base
+    by_layer = defaultdict(list)
+    for name in tensors:
+        if choice[name] == base:
+            by_layer[tensors[name]["layer"]].append(name)
+    spent, lifted = 0, []
+    for layer in sorted(by_layer, reverse=True):
+        names = by_layer[layer]
+        cost = sum(nbytes(name, lift) - nbytes(name, base) for name in names)
+        if spent + cost > budget:
+            break
+        for name in names:
+            choice[name] = lift
+        spent += cost
+        lifted.append(layer)
+    if all(choice[name] == ty for name, ty in before.items()):
+        return None
+    return {"type": lift, "budget": budget, "spent": spent, "layers": sorted(lifted)}
+
+
+# the hyper-connection mixers kept at full precision: at these ftypes a quantizable body tensor
+# of one of these kinds outside every block the MTP detection names carries a bf16 line
+# instead of the type the map gave it — a solved type, a shape pin's fallback or an
+# imatrix-free floor (a tiny one keeps its f32 line). Keyed on the kind, never on an
+# architecture: the up and down-inject mixers, and the older converter's down spelling. The
+# solve runs as it would without the rule, these tensors in it, so every other tensor's type
+# is unchanged; the byte prediction counts them at bf16, and so do the body's shares and
+# bitrate, over the whole solved body as without the rule — a bf16 line is off the base type.
+# An MTP block keeps its block line, which comes first
+HC_BF16_KINDS = frozenset({"hc_attn_up", "hc_ffn_up", "hc_attn_down_inject",
+                           "hc_ffn_down_inject", "hc_attn_down", "hc_ffn_down"})
+HC_BF16_FTYPES = frozenset({"q5_k_m", "q6_k_s", "q6_k", "q6_k_l"})
+HC_BF16_TYPE = "bf16"
+# the record's bytes note, when a pinned tensor carries the rule's bf16 line: that tensor is
+# outside both byte figures but is not the same type in both files
+HC_PINNED_NOTE = ", but for the pinned tensors under hc_bf16 — bf16 here, the heuristic's type there"
+
+
+def hc_bf16_names(ftype: str, inv, mtp_blocks: Iterable[int], fixed: Iterable[str] = ()) -> list[str]:
+    """the tensors the hyper-connection rule puts at bf16 for one ftype, in file order:
+    none off HC_BF16_FTYPES; else every quantizable `blk.N.<kind>.weight` with a kind in
+    HC_BF16_KINDS, N outside `mtp_blocks`, and not one of the `fixed` (tiny, f32) names."""
+    if ftype.lower() not in HC_BF16_FTYPES:
+        return []
+    by_name = {t["name"]: t for t in inv}
+    fixed = set(fixed)
+    return [name for name in hc_body_names(by_name, mtp_blocks)
+            if quantizable(by_name[name]) and name not in fixed]
+
+
+def hc_body_names(names: Iterable[str], mtp_blocks: Iterable[int]) -> list[str]:
+    """the `blk.N.<kind>.weight` names with a kind in HC_BF16_KINDS and N outside
+    `mtp_blocks`, in the order given — the name alone picks them: the kind is matched
+    whole, so `hc_*_norm`, the older `hc_*_inject`, `output_hc_*` and `nextn.hc_head_*`
+    never qualify. The map rule narrows these to the quantizable ones of a dry run; a
+    Q8_0 command line pins them all, a source's names being all it reads."""
+    mtp = {int(b) for b in mtp_blocks}
+    out = []
+    for name in names:
+        m = re.match(r"blk\.(\d+)\.(.+)\.weight$", name)
+        if m and m.group(2) in HC_BF16_KINDS and int(m.group(1)) not in mtp:
+            out.append(name)
+    return out
 
 # the embedding-class thresholds, as a share of the predicted file: at or below EMBD_LO a
 # table is cheap enough to keep at q8_0, at or above EMBD_HI it dominates the file and stays
@@ -460,7 +578,8 @@ def natural(name):
 def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
               model: str | None = None, imatrix: str | None = None,
               expert_notches: int | _FromTable = FROM_TABLE,
-              expert_share: float | None | _FromTable = FROM_TABLE) -> MapResult:
+              expert_share: float | None | _FromTable = FROM_TABLE,
+              architecture: str | None = None) -> MapResult:
     """the map text and metadata for one ftype.
 
     `inv` is the parsed inventory of that ftype's own dry run — for a virtual
@@ -472,6 +591,8 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     expert cap's two knobs, each left unset meaning what EXPERT_CAP holds for the
     ftype; production never passes them. A test or a preview passes them to build
     any other map — `expert_notches=0, expert_share=None` is the uncapped one.
+    `architecture` is the model's GGUF `general.architecture`; the gate/up back
+    fill (GATEUP_BACK_ARCHS) reads it, and None leaves the map as it was.
     """
     ft = ftype.lower()
     if ft not in FTYPES:
@@ -637,13 +758,50 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
                                for name, opts in bump_items)
         budget = crush_pass_bytes
     choice = solve_majority(items, budget, base, frac, sub=sub)
+    # the gate/up back fill, after the last solve: it moves only the solved gate and up
+    # routed experts and never adds bytes
+    back = None
+    if gateup_back_applies(ft, arch, architecture):
+        back = gateup_back(choice, {name: info[name] for name, _ in items
+                                    if name not in EMBD and GATEUP_BACK_KIND.match(info[name]["kind"])},
+                           base)
+        if back:
+            # a lifted tensor's candidate list may stop below the lift (a cap a caller asked
+            # for): its option is added so every byte sum below reads the type it carries
+            for name, opts in items:
+                if choice[name] == back["type"] and not any(o[0] == back["type"] for o in opts):
+                    t = info[name]
+                    opts.append((back["type"], sens[name] * r.get(back["type"], 0.0),
+                                 tensor_bytes(back["type"], t["ne0"], t["rows"])))
+    # the hyper-connection rule, after the last solve and the back fill: each of its tensors
+    # carries a bf16 line, whatever placed it; nothing else moves
+    hc = hc_bf16_names(ft, inv, pins.mtp_blocks, fixed_names)
+    hc_set = set(hc)
+    hc_solved = {name for name, _ in items if name in hc_set}
+    for name, opts in items:
+        if name in hc_solved:
+            choice[name] = HC_BF16_TYPE
+            t = info[name]
+            opts.append((HC_BF16_TYPE, 0.0, tensor_bytes(HC_BF16_TYPE, t["ne0"], t["rows"])))
     pred = sum(next(o[2] for o in opts if o[0] == choice[name]) for name, opts in items)
     heur = body_ref + embd_ref
 
     # A -> q4_0 for a whole block the MTP detection named, the ftype's imatrix-free floor for
-    # any other one; B -> the ftype's own fallback; C -> f32
+    # any other one; B -> the ftype's own fallback; C -> f32; a hyper-connection tensor's own
+    # line -> bf16, and one inside a whole-block pin gets a line of its own before the block's
     class_a_type = dict(pins.class_a_types(ft))
-    lines = [f"{p}=" + (shape_type.get(p) or pins.fixed.get(p) or class_a_type[p]) for p in pins.patterns]
+    hc_line = {"^" + name.replace(".", "\\.") + "$": name for name in hc}
+    hc_by_block = defaultdict(list)
+    for name in hc:
+        if name not in hc_solved:
+            hc_by_block[int(name.split(".")[1])].append(name)
+    lines = []
+    for p in pins.patterns:
+        b = block_id(p)
+        if b is not None:
+            lines += ["^" + name.replace(".", "\\.") + "$=" + HC_BF16_TYPE for name in hc_by_block[b]]
+        lines.append(f"{p}=" + (HC_BF16_TYPE if p in hc_line
+                                else shape_type.get(p) or pins.fixed.get(p) or class_a_type[p]))
     for name in sorted(embd_choice, key=natural):
         lines.append("^" + name.replace(".", "\\.") + "$=" + embd_choice[name])
     body_lines = [("^" + name.replace(".", "\\.") + "$=" + choice[name]) for name, _ in items if name not in EMBD]
@@ -653,6 +811,8 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         if name not in EMBD:
             hist[info[name]["kind"]][choice[name]] += 1
     base_share = 0.0
+    # the body's shares and bitrate are over the whole solved body, a hyper-connection tensor
+    # at its bf16 line and so off the base type
     bb = [(name, next(o[2] for o in opts if o[0] == choice[name]), choice[name]) for name, opts in items if name not in EMBD]
     if bb:
         base_share = sum(b for _, b, ty in bb if ty == base) / sum(b for _, b, _ in bb)
@@ -680,6 +840,8 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
                 # pin, recorded and the shape line repeats. So the shape line's type is
                 # what the file carries. A tiny (class-C) pin never sits in a pinned block.
                 pin_type.setdefault(t["name"], ty)
+    # a pinned hyper-connection tensor is at its bf16 line, which comes before any other
+    pin_type.update({name: HC_BF16_TYPE for name in hc if name not in hc_solved})
     file_bytes_pred, total_params = 0, 0
     for t in inv:
         total_params += t["ne0"] * t["rows"]
@@ -693,10 +855,12 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     # expert, and anywhere else the map is the uncapped one and says so, whatever was asked
     if not (expert_cap and expert_names):
         expert_notches, expert_share = EXPERT_OFF
-    # X<N> / x<F> carry the knobs applied, as the research label does
+    # X<N> / x<F> carry the knobs applied, as the research label does; B<N> marks a map the
+    # gate/up back fill changed, N its lifted layers, so it never reads as a plain share rung
     variant = (f"shr{rung_share:.2f}"
                + (f"X{expert_notches}" if expert_notches else "")
                + (f"x{expert_share:.2f}" if expert_share is not None else "")
+               + (f"B{len(back['layers'])}" if back else "")
                + ("+crush" if auto_crush else ""))
     meta = {"model": model, "imatrix": imatrix, "ftype": ft.upper(), "base_type": base, "family": fam,
             "recipe": recipe + ("+crush" if auto_crush else ""),
@@ -711,9 +875,21 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             "fixed_pins": {name: fixed_names[name] for name in sorted(fixed_names, key=natural)},
             "embeddings": embd_meta,
             "bytes": {"heuristic_body+embd": heur, "map_body+embd": pred, "ratio": round(pred / heur, 4) if heur else None,
-                      "note": "quantizable, unpinned tensors only; pinned/unquantized tensors are identical in both"},
+                      "note": "quantizable, unpinned tensors only; pinned/unquantized tensors are identical in both"
+                              + (HC_PINNED_NOTE if len(hc_solved) < len(hc) else "")},
             "expert_notches": expert_notches, "expert_share": expert_share,
             "expert_base_share": expert_base_share,
+            # the architecture the caller gave, and the back fill's record when it changed the
+            # map: then the body's base share is measured off the final map and is no longer
+            # held at rung_share, the tier's share — below it on both measured models
+            "gguf_arch": architecture,
+            "gateup_back": back,
+            # the hyper-connection tensors at bf16; a solved one is in the body's shares and
+            # bitrate below at bf16, off the base type, and the heuristic's bitrate is its own
+            "hc_bf16": {name: HC_BF16_TYPE for name in sorted(hc, key=natural)},
+            # how many of them the solve placed, and so are in the body figures; the rest
+            # are pinned and in none of them
+            "hc_bf16_in_body": len(hc_solved),
             "body_base_share": round(base_share, 3) if bb else None,
             "body_bpw": round(8.0 * body_bytes / body_params, 3) if (bb and body_params) else None,
             "body_bpw_heuristic": round(8.0 * body_ref / body_params, 3) if body_params else None,
