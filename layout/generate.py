@@ -11,7 +11,9 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     imatrix-free floor; class B, every weight whose ne0 is not a multiple of 256
     (embeddings included), pinned to the type the ftype's own dry run fell back
     to, which is exactly what the built-in heuristic would have chosen, so the
-    map is byte-neutral there; class C, every tiny body tensor (at or under
+    map is byte-neutral there — the per-layer embedding table excepted where
+    that fallback is iq4_nl: its line says q4_0, the same bytes (table_type);
+    class C, every tiny body tensor (at or under
     TINY_PARAMS parameters, or under TINY_SHARE of the body's parameters),
     pinned to f32. All three classes stay out of the
     body solve and out of the embedding rule, and pins are the first lines of
@@ -273,6 +275,26 @@ def hc_body_names(names: Iterable[str], mtp_blocks: Iterable[int]) -> list[str]:
             out.append(name)
     return out
 
+
+# the per-layer embedding table, when it is not 256 wide and the shape fallback would make it
+# iq4_nl, is q4_0 instead: the same bytes, the same quality and speed as measured, and the
+# more widely supported type. Keyed on the tensor's name, never on an architecture; every
+# other tensor with an iq4_nl fallback keeps it, and at IQ4_NL iq4_nl is the type the name
+# asks for, not a fallback
+TABLE_NAME = "per_layer_token_embd.weight"
+TABLE_FROM = "iq4_nl"
+TABLE_TYPE = "q4_0"
+
+
+def table_type(ftype: str, name: str, ty: str) -> str:
+    """the type a shape pin's line carries for `name`, given the type `ty` the ftype's own
+    dry run fell back to: TABLE_TYPE for the per-layer table where that is iq4_nl at any
+    ftype but IQ4_NL, `ty` for everything else."""
+    if name == TABLE_NAME and ty == TABLE_FROM and ftype.lower() != "iq4_nl":
+        return TABLE_TYPE
+    return ty
+
+
 # the embedding-class thresholds, as a share of the predicted file: at or below EMBD_LO a
 # table is cheap enough to keep at q8_0, at or above EMBD_HI it dominates the file and stays
 # on the target-based rule, between them it moves one notch up this ladder — at the Q4 rungs
@@ -481,7 +503,8 @@ def find_pins(inv_q8, covered: set[str], mtp_blocks: Iterable[int] = ()) -> Pins
     build_map). Class B — a row width
     that is not a multiple of 256, covered or not, embeddings included; no K/IQ type applies to
     them at all, so they carry the type the ftype's own dry run fell back to (filled in per ftype
-    by build_map).
+    by build_map) — but for the per-layer table, which carries q4_0 where that fallback is
+    iq4_nl (table_type).
     Class C — a body tensor at or under TINY_PARAMS parameters, or under TINY_SHARE of the
     body's own parameter count; structurally sensitive and trivially cheap, so it is kept at f32.
     """
@@ -614,7 +637,9 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     pin_res = [re.compile(p) for p in pins.patterns]
     inv = annotate([dict(t) for t in inv], pin_res)
     inv_type = {t["name"]: t["type"] for t in inv}
-    shape_type = {}  # class-B pattern -> the fallback type this ftype's dry run assigned
+    # class-B pattern -> the fallback type this ftype's dry run assigned, but for the
+    # per-layer table's q4_0 in place of iq4_nl (table_type)
+    shape_type = {}
     for p, name in pins.shape.items():
         ty = inv_type.get(name)
         if ty is None:
@@ -622,10 +647,12 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         if ty in SRC_TYPES:
             raise LayoutError(f"{ft}: shape-pinned tensor {name} was copied through as {ty} in the dry run — "
                               f"no quantized fallback to pin it to")
-        shape_type[p] = ty
+        shape_type[p] = table_type(ft, name, ty)
     pin_why = dict(pins.why)
-    for p in pins.shape:
-        pin_why[p] = f"{pin_why[p]} -> heuristic {shape_type[p]}"
+    for p, name in pins.shape.items():
+        pin_why[p] = f"{pin_why[p]} -> heuristic {inv_type[name]}"
+        if shape_type[p] != inv_type[name]:
+            pin_why[p] += f", {shape_type[p]} by the per-layer table rule"
     arch = classify(inv)
     tied = not any(t["name"] == "output.weight" for t in inv)
     per_layer = any(t["name"] == "per_layer_token_embd.weight" for t in inv)
