@@ -93,17 +93,25 @@ bytes held at the base type, and three rungs have no llama-quantize ftype of the
 `Q4_K_L` is quantized as `Q4_K_M`, and `Q6_K_L` and `Q6_K_S` as `Q6_K`, while the map is
 solved for the named rung. Every other rung uses its own name.
 
-Two kinds of map may not hold their rung's share: `IQ2_M` on a mixture-of-experts model
-whose architecture is `qwen35moe` or `qwen4exp`, and `Q5_K_M`, `Q6_K_S`, `Q6_K` and
-`Q6_K_L` on a model with the hyper-connection mixers described below. At `IQ2_M` a pass over the finished solve, the
+One rung depends on the model: on a mixture-of-experts model `IQ2_S` is base type `iq2_s`
+with 87 % of the body bytes held at it, where on every other model it is `iq2_xs` with
+70 %. There no embedding table is kept at `q8_0` for being small, as every other rung keeps
+one at or under 3 % of the file: it goes one step above the type the embedding rule gives it
+(`token_embd` at `q3_k` and `output` at `q5_k` when the two are separate). `MOE_RUNGS` in
+`generate.py` holds it.
+
+Two kinds of map may not hold their rung's share: `IQ2_M` and `IQ2_S` on a mixture-of-experts
+model whose architecture is `qwen35moe` or `qwen4exp`, and `Q5_K_M`, `Q6_K_S`, `Q6_K` and
+`Q6_K_L` on a model with the hyper-connection mixers described below. At `IQ2_M` and `IQ2_S` a pass over the finished solve, the
 gate/up back fill, takes the bytes the solve put above the base type on the routed
 `ffn_gate_exps` / `ffn_up_exps`, sets those tensors to the base type and re-spends the
 bytes one IQ type up (`iq2_s` to `iq3_xxs`), a layer's gate and up together, from the
 last layer backwards, stopping at the first layer that does not fit, so the file never
 grows. The record says so: `gateup_back` holds the lift type, the budget, the bytes spent
 and the lifted layers, `body_base_share` and `expert_base_share` are measured off the
-final map and not held at `rung_share`, which stays the rung's share (below it on both
-models the rule was measured on: 0.631 on Qwen4-35B-A3B, 0.615 on Qwen3.6-35B-A3B), and the `variant` label carries `B<N>` for N lifted layers. Every other map
+final map and not held at `rung_share`, which stays the rung's share (below it on every
+map the rule was measured with: `IQ2_M` 0.631 on Qwen4-35B-A3B and 0.615 on Qwen3.6-35B-A3B,
+`IQ2_S` 0.841 on the latter), and the `variant` label carries `B<N>` for N lifted layers. Every other map
 carries `gateup_back` as null.
 
 At `Q5_K_M`, `Q6_K_S`, `Q6_K` and `Q6_K_L` the hyper-connection mixers of a `qwen4exp`
@@ -146,6 +154,6 @@ next to the GGUF, and the release README links them.
 
 ## This export
 
-Generator key: 77d0cdd4c18e3e67
+Generator key: a67b6efe16e7e59a
 
 The method write-up is linked from every release's README.

@@ -27,6 +27,8 @@ BLOCK = {
     "f16": (1, 2), "bf16": (1, 2), "f32": (1, 4),
     # legacy/fallback types the built-in heuristic can still emit in a dry run
     "q4_0": (32, 18), "q4_1": (32, 20), "q5_0": (32, 22), "q5_1": (32, 24), "mxfp4": (32, 17),
+    # never quantized: an integer lookup table (DeepSeek-V4's ffn_gate_tid2eid) is copied through
+    "i32": (1, 4),
 }
 K_TYPES = ["q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0"]
 IQ_TYPES = ["iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs"]
@@ -127,42 +129,79 @@ def solve_majority(items, budget, base, frac, sub=None):
     measures the whole body (a tensor crushed below base counts as off base). It is carried by a
     third multiplier nu, charged on a `names` item whose type is not `base` and bisected around
     the mu/lam solve only when that solve falls short of it; the greedy fill rejects any move
-    that breaks either share. With sub=None the solve is the two-multiplier one above."""
+    that breaks either share. With sub=None the solve is the two-multiplier one above.
+
+    Item names are unique, an option is a (type, damage, bytes) tuple — hashable, since equal
+    option lists are grouped by value — with integer bytes, and damage is finite. Every
+    comparison is made on a value computed from the same operands by the same
+    operations as the plain per-tensor solve (`tests/layout_solve_reference.py` keeps it and
+    holds this one to it); three things are done once where that solve repeats them:
+
+    - body tensors whose option lists are equal value for value and that `sub` treats alike take
+      the same option at every (lam, mu, nu), so the least-cost option is found once per group;
+    - the byte sums are integers, so they are summed per group (and kept as running totals in
+      the greedy fill) rather than over every tensor, with the same results;
+    - the greedy fill keeps each tensor's best move and re-rates a tensor only when its own
+      choice moved, one of its options was struck, or the slack fell below its kept move's
+      bytes — the first best move in items order, then option order, is the one taken, as in a
+      full scan."""
     body = [n for n, _ in items if not is_embd_name(n)]
+    body_set = set(body)
     opts_by = dict(items)
-    sub_names = set(sub[0]) & set(body) if sub else set()
+    sub_names = set(sub[0]) & body_set if sub else set()
     sub_frac = sub[1] if sub else 0.0
 
+    # body tensors by (option list, sub membership): each group is (rows, members, in_sub), a row
+    # per option (damage, bytes, off base) in the option order
+    group_of, groups = {}, []
+    embd_bytes = 0
+    for name, opts in items:
+        if name not in body_set:
+            embd_bytes += opts[0][2]
+            continue
+        if not opts:
+            raise ValueError("min() arg is an empty sequence")
+        key = (tuple(opts), name in sub_names)
+        g = group_of.get(key)
+        if g is None:
+            g = group_of[key] = len(groups)
+            groups.append(([(o[1], o[2], o[0] != base) for o in opts], [], name in sub_names))
+        groups[g][1].append(name)
+
     def pick(lam, mu, nu=0.0):
-        ch = {}
-        for name, opts in items:
-            if name in body:
-                m = (mu + nu) if name in sub_names else mu
-                ch[name] = min(opts, key=lambda o: o[1] + lam * o[2] + (m * o[2] if o[0] != base else 0.0))
-            else:
-                ch[name] = opts[0]
-        return ch
-
-    def stats(ch):
-        tot = sum(o[2] for o in ch.values())
-        bb = sum(ch[n][2] for n in body)
-        at = sum(ch[n][2] for n in body if ch[n][0] == base)
-        return tot, (at / bb if bb else 1.0)
-
-    def sub_share(ch):
-        sb = sum(ch[n][2] for n in sub_names)
-        sa = sum(ch[n][2] for n in sub_names if ch[n][0] == base)
-        return sa / sb if sb else 1.0
+        """each group's least-cost option, the first in option order on a tie: (the option index
+        per group, total bytes, body share at base, sub share at base)."""
+        sel = []
+        bb = at = sb = sa = 0
+        for rows, members, in_sub in groups:
+            m = (mu + nu) if in_sub else mu
+            j = 0
+            best = None
+            for i, (d, b, off) in enumerate(rows):
+                v = d + lam * b + (m * b if off else 0.0)
+                if best is None or v < best:
+                    best, j = v, i
+            sel.append(j)
+            _, b, off = rows[j]
+            b *= len(members)
+            bb += b
+            if not off:
+                at += b
+            if in_sub:
+                sb += b
+                if not off:
+                    sa += b
+        return sel, embd_bytes + bb, (at / bb if bb else 1.0), (sa / sb if sb else 1.0)
 
     def solve_lam(mu, nu=0.0):
         lo, hi = 0.0, 1.0
-        while stats(pick(hi, mu, nu))[0] > budget and hi < 1e12:
+        while pick(hi, mu, nu)[1] > budget and hi < 1e12:
             hi *= 4
-        if stats(pick(lo, mu, nu))[0] <= budget:
+        if pick(lo, mu, nu)[1] <= budget:
             return pick(lo, mu, nu)
         for _ in range(80):
             mid = (lo + hi) / 2
-            if stats(pick(mid, mu, nu))[0] <= budget:
+            if pick(mid, mu, nu)[1] <= budget:
                 hi = mid
             else:
                 lo = mid
@@ -171,12 +210,12 @@ def solve_majority(items, budget, base, frac, sub=None):
     def solve_mu(nu=0.0):
         mu_lo, mu_hi = 0.0, 1e-12
         ch = solve_lam(0.0, nu)
-        if stats(ch)[1] < frac:
-            while stats(solve_lam(mu_hi, nu))[1] < frac and mu_hi < 1e3:
+        if ch[2] < frac:
+            while solve_lam(mu_hi, nu)[2] < frac and mu_hi < 1e3:
                 mu_hi *= 4
             for _ in range(60):
                 mid = (mu_lo + mu_hi) / 2
-                if stats(solve_lam(mid, nu))[1] >= frac:
+                if solve_lam(mid, nu)[2] >= frac:
                     mu_hi = mid
                 else:
                     mu_lo = mid
@@ -184,43 +223,75 @@ def solve_majority(items, budget, base, frac, sub=None):
         return ch
 
     ch = solve_mu()
-    if sub_names and sub_share(ch) < sub_frac:
+    if sub_names and ch[3] < sub_frac:
         # an unreachable sub share ends on the largest nu tried, the closest solution from
         # above, exactly as the mu loop's own bound does
         nu_lo, nu_hi = 0.0, 1e-12
-        while sub_share(solve_mu(nu_hi)) < sub_frac and nu_hi < 1e3:
+        while solve_mu(nu_hi)[3] < sub_frac and nu_hi < 1e3:
             nu_hi *= 4
         for _ in range(SUB_STEPS):
             mid = (nu_lo + nu_hi) / 2
-            if sub_share(solve_mu(mid)) >= sub_frac:
+            if solve_mu(mid)[3] >= sub_frac:
                 nu_hi = mid
             else:
                 nu_lo = mid
         ch = solve_mu(nu_hi)
     # greedy fill of the slack, keeping the majority
-    cur = dict(ch)
-    tot_b = stats(cur)[0]
+    chosen = {}
+    for (_, members, _), j in zip(groups, ch[0], strict=True):
+        for name in members:
+            chosen[name] = opts_by[name][j]
+    cur = {name: chosen[name] if name in body_set else opts[0] for name, opts in items}
+    bb = sum(cur[n][2] for n in body)
+    at = sum(cur[n][2] for n in body if cur[n][0] == base)
+    sb = sum(cur[n][2] for n in sub_names)
+    sa = sum(cur[n][2] for n in sub_names if cur[n][0] == base)
+    tot_b = embd_bytes + bb
+
+    def rate(name, slack):
+        """the tensor's best move against `slack`: (damage saved per byte, option, bytes)."""
+        c = cur[name]
+        best = None
+        for o in opts_by[name]:
+            db = o[2] - c[2]
+            dd = c[1] - o[1]
+            if db <= 0 or db > slack or dd <= 0:
+                continue
+            r = dd / db
+            if best is None or r > best[0]:
+                best = (r, o, db)
+        return best
+
+    # the slack only falls, so a kept move stays its tensor's best while it still fits
+    kept = [None] * len(body)
+    stale = set(range(len(body)))
     while True:
         slack = budget - tot_b
-        best = None
-        for name in body:
-            c = cur[name]
-            for o in opts_by[name]:
-                db = o[2] - c[2]
-                dd = c[1] - o[1]
-                if db <= 0 or db > slack or dd <= 0:
-                    continue
-                r = dd / db
-                if best is None or r > best[0]:
-                    best = (r, name, o)
-        if best is None:
+        best_i = None
+        for i, name in enumerate(body):
+            k = kept[i]
+            if i in stale or (k is not None and k[2] > slack):
+                k = kept[i] = rate(name, slack)
+            if k is not None and (best_i is None or k[0] > kept[best_i][0]):
+                best_i = i
+        stale.clear()
+        if best_i is None:
             break
-        _, name, o = best
+        name = body[best_i]
+        o = kept[best_i][1]
         prev = cur[name]
-        cur[name] = o
-        if stats(cur)[1] < frac or (sub_names and sub_share(cur) < sub_frac):
-            cur[name] = prev
+        stale.add(best_i)
+        n_bb = bb - prev[2] + o[2]
+        n_at = at - (prev[2] if prev[0] == base else 0) + (o[2] if o[0] == base else 0)
+        n_sb, n_sa = sb, sa
+        if name in sub_names:
+            n_sb = sb - prev[2] + o[2]
+            n_sa = sa - (prev[2] if prev[0] == base else 0) + (o[2] if o[0] == base else 0)
+        if ((n_at / n_bb if n_bb else 1.0) < frac
+                or (sub_names and (n_sa / n_sb if n_sb else 1.0) < sub_frac)):
             opts_by[name] = [x for x in opts_by[name] if x is not o]
             continue
+        cur[name] = o
+        bb, at, sb, sa = n_bb, n_at, n_sb, n_sa
         tot_b += o[2] - prev[2]
     return {n: o[0] for n, o in cur.items()}

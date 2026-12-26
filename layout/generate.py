@@ -23,17 +23,20 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     below EMBD_LO to q8_0, at or above EMBD_HI to the target-based rule's type
     for the ftype and tied/untied, between them one notch above that rule, except
     that at the Q4 rungs and above the notch never exceeds the heuristic's own
-    type for the tensor.
+    type for the tensor. IQ2_S on a MoE body keeps no table at q8_0 for being small
+    (MOE_RUNGS): one below EMBD_LO goes one notch above the rule like the middle band.
   * the body rule (every model class at every share rung; plain dense
     all-attention models without per-layer embeddings are solved from the prior's
     own dense table, the `dense|...` cells, while per-layer-embedding models
     (Gemma-E) classify as dense but stay on the pooled cells): the ftype-identity search — the base type is a floor and the rung is the tier's
     minimum share of body bytes held at it (S/M/L in TIER_SHARE), with no byte
     budget at all; everything above that share is spent by damage per byte from
-    the frozen cross-model prior and the bitrate falls where it falls.
+    the frozen cross-model prior and the bitrate falls where it falls. On a MoE body
+    IQ2_S is a rung of its own (MOE_RUNGS): base type iq2_s, not iq2_xs, at a share of
+    0.87, not its tier's.
   * K-quant ftypes never receive IQ types; on MoE and per-layer-embedding models
     an IQ ftype (except IQ4_NL, which stays repackable) may also crush below the
-    base type, in a two-pass solve: bump-only at the tier's share, then re-solved
+    base type, in a two-pass solve: bump-only at the rung's share, then re-solved
     at those bytes with the crush candidates allowed, the share still held.
   * the expert cap, on a MoE body only and per ftype (EXPERT_CAP; every ftype it
     does not name is uncapped): a routed expert (`ffn_{down,gate,up,gate_up}_exps`;
@@ -42,10 +45,10 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     tier's whole-body share, in both passes of the solve.
   * the gate/up back fill, a pass over the finished solve on a MoE body of a listed
     GGUF architecture at a listed ftype (GATEUP_BACK_ARCHS / GATEUP_BACK_FTYPES — IQ2_M
-    on qwen35moe and qwen4exp): the bytes the solve put above the base type on the
-    routed gate and up experts are re-spent one IQ notch up from the last layer
+    and IQ2_S on qwen35moe and qwen4exp): the bytes the solve put above the base type on
+    the routed gate and up experts are re-spent one IQ notch up from the last layer
     backwards, so the file never grows and the body's base share is no longer held at
-    the tier's but measured off the final map (below it on both measured models), which
+    the rung's but measured off the final map (below it on every measured map), which
     the record says. Without an architecture it never acts.
 
 Stdlib only and free of I/O beyond reading the packaged prior: the caller runs
@@ -103,7 +106,8 @@ TINY_PARAMS = 1 << 18
 TINY_SHARE = 1e-6
 
 # ftype -> (base tensor type, family). Beware llama-quantize's naming: ftype iq2_s produces
-# IQ2_XS tensors, iq2_m produces IQ2_S, iq3_xs/iq3_m produce IQ3_S.
+# IQ2_XS tensors, iq2_m produces IQ2_S, iq3_xs/iq3_m produce IQ3_S. The base type of a map is
+# rung_of's, which on a `moe` body can be another one (MOE_RUNGS).
 FTYPES = {
     "iq1_s": ("iq1_s", "iq"), "iq1_m": ("iq1_m", "iq"),
     "iq2_xxs": ("iq2_xxs", "iq"), "iq2_xs": ("iq2_xs", "iq"), "iq2_s": ("iq2_xs", "iq"), "iq2_m": ("iq2_s", "iq"),
@@ -119,7 +123,7 @@ FTYPES = {
     "q6_k_s": ("q6_k", "k"), "q4_k_l": ("q4_k", "k"), "q6_k_l": ("q6_k", "k"),
 }
 # every ftype is the same recipe — a share rung (`ident`): the embedding class placed by the
-# share rule, the body solved at the tier's minimum base share of body bytes with no byte
+# share rule, the body solved at the rung's minimum base share of body bytes with no byte
 # budget at all. There is no per-ftype exception left.
 BODY_TYPES = {"iq4_nl": ["iq4_nl", "q5_k", "q6_k", "q8_0"]}  # keep IQ4_NL files repackable: no q4_k/iq4_xs in the body
 
@@ -131,6 +135,33 @@ TIER_S = {"q3_k_s", "q4_k_s", "q2_k_s", "q5_k_s", "q6_k_s", "iq3_xs", "iq2_xs", 
 TIER_L = {"q3_k_l", "iq3_m", "q4_k_l", "q6_k_l"}
 # every other share ftype (q3_k_m, q4_k_m, q2_k, q5_k_m, q6_k, iq3_s, iq3_xxs, iq2_s,
 # iq2_m, iq2_xxs, iq4_nl, iq1_s, iq1_m) is tier M
+
+
+class Rung(NamedTuple):
+    """what a rung is on one body class: the base type, the minimum share of body bytes held
+    at it, and the file share at or under which an embedding-class table is kept at q8_0
+    (0.0 keeps none there: a table's share is always above it)."""
+
+    base: str
+    share: float
+    embd_lo: float
+
+
+# the ftypes that are another rung on a `moe` body than on every other class. The tier's name
+# does not change with it, and neither does the imatrix-free floor, which is FTYPES' base's
+# (no_imatrix_type): the dry run's command line is written before a map knows the body class,
+# so an entry's base must have the same floor as FTYPES' for that ftype
+MOE_RUNGS: dict[str, Rung] = {"iq2_s": Rung("iq2_s", 0.87, 0.0)}
+
+
+def rung_of(ftype: str, body_class: str) -> Rung:
+    """the ftype's rung on a body class: its MOE_RUNGS entry on a `moe` body, else FTYPES'
+    base type at its tier's share, with the EMBD_LO threshold every rung shares."""
+    ft = ftype.lower()
+    if body_class == "moe" and ft in MOE_RUNGS:
+        return MOE_RUNGS[ft]
+    return Rung(FTYPES[ft][0], TIER_SHARE[tier_of(ft)], EMBD_LO)
+
 
 # the routed experts the expert cap names, cuts and measures, upstream's fused gate+up spelling
 # included; a shared expert (every `*_shexp`, the fused one too) is an ordinary skeleton tensor.
@@ -172,10 +203,10 @@ def expert_cap_of(ftype: str) -> tuple[int, float | None]:
 # them above the base type to the base type, and re-spends those bytes one IQ notch up, a
 # layer's gate and up together, from the last layer backwards — stopping at the first layer
 # that does not fit, so the file never grows. The base share of body bytes is then measured
-# off the final map and no longer held at the tier's share — below it on both measured
-# models — which the record says
+# off the final map and no longer held at the rung's share — below it on every measured
+# map — which the record says
 GATEUP_BACK_ARCHS = frozenset({"qwen35moe", "qwen4exp"})
-GATEUP_BACK_FTYPES = frozenset({"iq2_m"})
+GATEUP_BACK_FTYPES = frozenset({"iq2_m", "iq2_s"})
 GATEUP_BACK_KIND = re.compile(r"ffn_(gate|up)_exps$")
 
 
@@ -296,9 +327,11 @@ def table_type(ftype: str, name: str, ty: str) -> str:
 
 
 # the embedding-class thresholds, as a share of the predicted file: at or below EMBD_LO a
-# table is cheap enough to keep at q8_0, at or above EMBD_HI it dominates the file and stays
-# on the target-based rule, between them it moves one notch up this ladder — at the Q4 rungs
-# and above capped at the heuristic's own type for the tensor, which the notch never exceeds
+# table is cheap enough to keep at q8_0 (but on a rung whose own threshold in MOE_RUNGS says
+# otherwise: there it takes the notch of the tables between the two), at or above EMBD_HI it
+# dominates the file and stays on the target-based rule, between them it moves one notch up
+# this ladder — at the Q4 rungs and above capped at the heuristic's own type for the tensor,
+# which the notch never exceeds
 EMBD_LO, EMBD_HI = 0.03, 0.15
 EMBD_LADDER = ["q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0"]
 
@@ -474,6 +507,9 @@ def no_imatrix_type(ftype: str) -> str:
     """the ftype's imatrix-free floor: the smallest type llama-quantize accepts without
     imatrix data, inside the ftype's own family, at or above the base type's bitrate.
 
+    A function of the ftype alone, off FTYPES' base type: the pins it types go on the dry
+    run's command line, before a body class is known.
+
     q2_k is excluded for Q2_K_S — llama-quantize requires an imatrix for q2_k tensors
     inside a Q2_K_S file.
     """
@@ -633,7 +669,7 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     if prior is None:
         prior = load_prior()
     pr, kind_prior, r = prior.prior, prior.kind_prior, prior.r
-    base, fam = FTYPES[ft]
+    fam = FTYPES[ft][1]
     pin_res = [re.compile(p) for p in pins.patterns]
     inv = annotate([dict(t) for t in inv], pin_res)
     inv_type = {t["name"]: t["type"] for t in inv}
@@ -654,6 +690,7 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         if shape_type[p] != inv_type[name]:
             pin_why[p] += f", {shape_type[p]} by the per-layer table rule"
     arch = classify(inv)
+    base, rung_share, embd_lo = rung_of(ft, arch)
     tied = not any(t["name"] == "output.weight" for t in inv)
     per_layer = any(t["name"] == "per_layer_token_embd.weight" for t in inv)
     if arch == "dense" and not per_layer:
@@ -666,10 +703,9 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             if t["layer"] is not None:
                 t["lk"] = "dense"
     bpw = bits_per_weight
-    # every ftype is a share rung: the tier's base share of body bytes replaces the byte
+    # every ftype is a share rung: the rung's base share of body bytes replaces the byte
     # budget entirely, and the body is solved for every model class
     recipe = "ident"
-    rung_share = TIER_SHARE[tier_of(ft)]
     body_layers = [t["layer"] for t in inv if t["layer"] is not None and t["quant"] and not t["pinned"]]
     if not body_layers:
         raise LayoutError(f"{ft}: no unpinned quantizable body tensor to solve — every block is "
@@ -702,12 +738,13 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         if t["name"] in EMBD and t["quant"] and not t["pinned"]:
             share = t["bytes"] / file_bytes_heur
             # value per overall bit: a table that is a small share of the file is cheap
-            # to keep at q8_0, one that dominates it stays on the target-based rule
+            # to keep at q8_0 (where the rung keeps any there), one that dominates it stays on
+            # the target-based rule
             base_ty = rule_type(t)
-            ty = "q8_0" if share <= EMBD_LO else (base_ty if share >= EMBD_HI else notch_up(base_ty))
+            ty = "q8_0" if share <= embd_lo else (base_ty if share >= EMBD_HI else notch_up(base_ty))
             # at the Q4 rungs and above the middle band's notch is a ceiling, not a raise:
             # the tensor never gets more bits per weight than the heuristic's own type for it
-            if (EMBD_LO < share < EMBD_HI and cap_ftype
+            if (embd_lo < share < EMBD_HI and cap_ftype
                     and bits_per_weight(ty) > bits_per_weight(t["type"])):
                 ty = t["type"]
             if ty not in NO_IMATRIX_OK:
@@ -775,7 +812,7 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     budget = float("inf")
     if auto_crush:
         # the IQ crush pass has no heuristic budget to be neutral against: pass 1 solves
-        # bump-only at the tier's share, pass 2 re-solves at those bytes with the crush
+        # bump-only at the rung's share, pass 2 re-solves at those bytes with the crush
         # candidates allowed, so a crush only ever funds a bump
         bump_items = [(name, opts if name in EMBD
                        else [o for o in opts if bpw(o[0]) >= bpw(base) - 1e-9] or opts)
@@ -908,7 +945,7 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             "expert_base_share": expert_base_share,
             # the architecture the caller gave, and the back fill's record when it changed the
             # map: then the body's base share is measured off the final map and is no longer
-            # held at rung_share, the tier's share — below it on both measured models
+            # held at rung_share, the rung's share — below it on every measured map
             "gguf_arch": architecture,
             "gateup_back": back,
             # the hyper-connection tensors at bf16; a solved one is in the body's shares and
