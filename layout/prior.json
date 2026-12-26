@@ -1,5 +1,5 @@
 {
- "source": "scripts/layout-gen.py --dump-prior: build_prior/type_ratios of layout-search.py over the 0.8B + 4B degrade-one tables and pure-type rows of bench-results/layout-runs.csv; the dense|... cells from the granite-3b + granite-8b degrade-one rows",
+ "source": "scripts/layout-gen.py --dump-prior: build_prior/type_ratios of layout-search.py over the 0.8B + 4B degrade-one tables and pure-type rows of bench-results/layout-runs.csv; the dense|... cells from the granite-3b + granite-8b degrade-one rows, except the kind cell dense|attn_gate, set to dense|attn_q's and measured on Muse-Glimmer-1.5-30B",
  "prior": {
   "-|attn_gate|early": 0.0032042174351316387,
   "-|attn_gate|first": 0.020865977856971207,
@@ -168,6 +168,7 @@
   "attn|ffn_down": 0.010803235780559322,
   "attn|ffn_gate": 0.005868367559951754,
   "attn|ffn_up": 0.010002497926203387,
+  "dense|attn_gate": 0.0007670414969951939,
   "dense|attn_k": 0.0009661257614753833,
   "dense|attn_output": 0.0028561803510809094,
   "dense|attn_q": 0.0007670414969951939,

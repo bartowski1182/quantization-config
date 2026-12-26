@@ -32,8 +32,10 @@ binary, and because the shape pins (any weight whose first dimension is not a mu
 
 ## The prior
 
-`prior.json` is frozen and never hand-edited: it is produced by the measurement campaign
-that fit it, and any change to it changes the generator key. It has three parts:
+`prior.json` is frozen: it is written by the measurement campaign's rebuild, from the
+measurements it was fit on plus the named, separately measured cells that rebuild carries (one
+today, `dense|attn_gate`), and a cell is never edited into the file alone. Any change to it
+changes the generator key. It has three parts:
 
 - `prior`, the sensitivity cells, keyed `context|kind|band`. The context is `attn`,
   `gdn`, `dense` or `-` (the pooled cells), the kind is the tensor's role
@@ -49,7 +51,9 @@ that fit it, and any change to it changes the generator key. It has three parts:
   the cell.
 
 The cells were fit from degrade-one measurements on Qwen3.5-0.8B and 4B, with the
-`dense` cells fit from granite-3b and granite-8b.
+`dense` cells fit from granite-3b and granite-8b. The exception is `dense|attn_gate`, a
+`kind_prior` cell only: neither granite has an attention gate, so it is set to the
+`dense|attn_q` value and was measured with that value on Muse-Glimmer-1.5-30B.
 
 ## How a map is built
 
@@ -154,6 +158,6 @@ next to the GGUF, and the release README links them.
 
 ## This export
 
-Generator key: a67b6efe16e7e59a
+Generator key: 8667991aaa471cd0
 
 The method write-up is linked from every release's README.

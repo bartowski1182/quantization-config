@@ -171,11 +171,11 @@ EXPERT_KIND = re.compile(r"ffn_(down|gate|up|gate_up)_exps$")
 # (notches, share): a solved routed expert's candidate types above the base type stop at the
 # next `notches` types up (the crush candidates at or below the base type are untouched), and
 # at least `share` of the solved routed experts' chosen bytes sit at the base type, a second
-# constraint beside the tier's whole-body share. Only the ftypes measured capped are here;
-# Q4_K_L takes tier L's measured share beside Q3_K_L and IQ3_M. Every other ftype is uncapped
-# (EXPERT_OFF: no notch cut, no expert share)
+# constraint beside the tier's whole-body share. Only ftypes measured capped are here; IQ3_S was
+# too and is left out on purpose, its capped map being worse for its size than its neighbours'.
+# Every other ftype is uncapped (EXPERT_OFF: no notch cut, no expert share)
 EXPERT_CAP: dict[str, tuple[int, float]] = {
-    "q3_k_m": (1, 0.90), "q4_k_m": (1, 0.90), "q5_k_m": (1, 0.90),
+    "q3_k_m": (1, 0.90), "q4_k_m": (1, 0.90), "q5_k_m": (1, 0.90), "iq4_nl": (1, 0.90),
     "q3_k_l": (1, 0.70), "iq3_m": (1, 0.70), "q4_k_l": (1, 0.70),
 }
 EXPERT_OFF: tuple[int, float | None] = (0, None)
@@ -336,9 +336,9 @@ EMBD_LO, EMBD_HI = 0.03, 0.15
 EMBD_LADDER = ["q2_k", "q3_k", "q4_k", "q5_k", "q6_k", "q8_0"]
 
 PRIOR_PATH = Path(__file__).with_name("prior.json")
-# the packaged prior is identical to the research campaign's copy
-# (research/layout-maps/scripts/layout-prior.json) and is never hand-edited: it is
-# rebuilt only by that campaign's --dump-prior over its measurement CSV.
+# identical to research/layout-maps/scripts/layout-prior.json, and what that campaign's
+# --dump-prior writes: the cells fit from its measurement CSV plus the named, measured kind
+# cells the rebuild itself carries. A cell is never edited into the file alone.
 PRIOR_NAME = "layout/prior.json"
 GENERATOR = "auto_quant_v2.layout"
 # the files whose content defines what a map is: the prior and the three rule modules.
