@@ -50,6 +50,14 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     backwards, so the file never grows and the body's base share is no longer held at
     the rung's but measured off the final map (below it on every measured map), which
     the record says. Without an architecture it never acts.
+  * the dense Q4_K_M rule, over the finished solve of a dense body without per-layer
+    embeddings, at Q4_K_M alone: a plain body carries one type per kind on every layer for
+    the seven DENSE_FIXED_TYPES kinds, every other line as the solve and the embedding rule
+    left it; a body with `shortconv` tensors in a block carries, on every line that is not
+    a pin, the type the ftype's own dry run gave the tensor. The body's base share is then
+    measured off the final map, not held at the rung's, and the record names the rule and,
+    for a plain body, the kinds it typed. A plain body with none of the seven kinds solved
+    is the solve's map, and recorded as one.
 
 Stdlib only and free of I/O beyond reading the packaged prior: the caller runs
 the dry runs and writes the files.
@@ -304,6 +312,52 @@ def hc_body_names(names: Iterable[str], mtp_blocks: Iterable[int]) -> list[str]:
         m = re.match(r"blk\.(\d+)\.(.+)\.weight$", name)
         if m and m.group(2) in HC_BF16_KINDS and int(m.group(1)) not in mtp:
             out.append(name)
+    return out
+
+
+# the dense Q4_K_M rule: on a `dense` body with no per-layer embedding table, at this ftype
+# and no other (the virtual q4_k_l included, a rung of its own), a pass over the finished
+# solve. A plain body: every solved tensor of one of these kinds, matched whole, carries the
+# kind's type on every layer; a solved tensor of any other kind keeps the solve's type, the
+# embeddings the embedding rule's. A body with a `blk.N.shortconv.*` tensor: every solved
+# tensor and every embedding the embedding rule placed carries the type the ftype's own dry
+# run gave it, the built-in heuristic's. It stays a map rather than no map: a canary map arm
+# without one is judged as the map failing, for every size. The pins of all three classes
+# keep their lines under both. The rung's share no longer holds the body: its base share is
+# measured off the final map, and `dense_rule` in the record names the rule that made it,
+# `dense_kinds` what the fixed one typed. A plain body where it typed nothing (every tensor
+# of the seven kinds pinned, or none of them in the model) is the solve's map: no rule named
+DENSE_RULE_FTYPE = "q4_k_m"
+DENSE_FIXED = "dense-by-kind"
+CONV_HEURISTIC = "conv-heuristic"
+DENSE_FIXED_TYPES = {
+    "ffn_down": "q5_k", "attn_output": "q5_k", "attn_k": "q5_k", "attn_v": "q5_k",
+    "ffn_up": "q4_k", "ffn_gate": "q4_k", "attn_q": "q4_k",
+}
+CONV_NAME = re.compile(r"blk\.\d+\.shortconv\.")
+
+
+def dense_rule(ftype: str, body_class: str, names: Iterable[str]) -> str | None:
+    """the rule that types a body at DENSE_RULE_FTYPE, from its class and every tensor name
+    of the inventory: CONV_HEURISTIC for a `dense` body with a `shortconv` tensor in a block,
+    DENSE_FIXED for any other `dense` body, None for a model with a per-layer embedding
+    table, every other class and every other ftype."""
+    names = set(names)
+    if ftype.lower() != DENSE_RULE_FTYPE or body_class != "dense" or TABLE_NAME in names:
+        return None
+    return CONV_HEURISTIC if any(CONV_NAME.match(n) for n in names) else DENSE_FIXED
+
+
+def fixed_kinds(inv, solved) -> dict[str, dict]:
+    """what the fixed rule typed, in DENSE_FIXED_TYPES' order: a kind with a tensor in
+    `solved` -> its type, how many tensors carry it by the rule, and how many `other` tensors
+    of the kind the rule left alone (pinned, or copied through). `inv` is annotated."""
+    out = {}
+    for kind, ty in DENSE_FIXED_TYPES.items():
+        names = [t["name"] for t in inv if t["kind"] == kind]
+        n = sum(name in solved for name in names)
+        if n:
+            out[kind] = {"type": ty, "tensors": n, "other": len(names) - n}
     return out
 
 
@@ -847,6 +901,24 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             choice[name] = HC_BF16_TYPE
             t = info[name]
             opts.append((HC_BF16_TYPE, 0.0, tensor_bytes(HC_BF16_TYPE, t["ne0"], t["rows"])))
+    # the dense Q4_K_M rule, over the finished solve: the solve ran with every kind in it, so
+    # a line the rule does not name is the one it would have been without the rule
+    dense = dense_rule(ft, arch, inv_type)
+    dense_kinds = fixed_kinds(inv, info) if dense == DENSE_FIXED else None
+    if dense == DENSE_FIXED and not dense_kinds:
+        dense = dense_kinds = None
+    for name, opts in items:
+        if dense == CONV_HEURISTIC:
+            ty = inv_type[name]
+            if name in EMBD:
+                embd_choice[name] = embd_meta[name] = embd_shares[name]["type"] = ty
+        elif dense == DENSE_FIXED and name not in EMBD:
+            ty = DENSE_FIXED_TYPES.get(info[name]["kind"], choice[name])
+        else:
+            continue
+        choice[name] = ty
+        if not any(o[0] == ty for o in opts):
+            opts.append((ty, 0.0, tensor_bytes(ty, info[name]["ne0"], info[name]["rows"])))
     pred = sum(next(o[2] for o in opts if o[0] == choice[name]) for name, opts in items)
     heur = body_ref + embd_ref
 
@@ -920,12 +992,13 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     if not (expert_cap and expert_names):
         expert_notches, expert_share = EXPERT_OFF
     # X<N> / x<F> carry the knobs applied, as the research label does; B<N> marks a map the
-    # gate/up back fill changed, N its lifted layers, so it never reads as a plain share rung
-    variant = (f"shr{rung_share:.2f}"
-               + (f"X{expert_notches}" if expert_notches else "")
-               + (f"x{expert_share:.2f}" if expert_share is not None else "")
-               + (f"B{len(back['layers'])}" if back else "")
-               + ("+crush" if auto_crush else ""))
+    # gate/up back fill changed, N its lifted layers, so it never reads as a plain share rung;
+    # a body the dense Q4_K_M rule typed is labelled with the rule's own name
+    variant = dense or (f"shr{rung_share:.2f}"
+                        + (f"X{expert_notches}" if expert_notches else "")
+                        + (f"x{expert_share:.2f}" if expert_share is not None else "")
+                        + (f"B{len(back['layers'])}" if back else "")
+                        + ("+crush" if auto_crush else ""))
     meta = {"model": model, "imatrix": imatrix, "ftype": ft.upper(), "base_type": base, "family": fam,
             "recipe": recipe + ("+crush" if auto_crush else ""),
             "variant": variant,
@@ -954,6 +1027,12 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             # how many of them the solve placed, and so are in the body figures; the rest
             # are pinned and in none of them
             "hc_bf16_in_body": len(hc_solved),
+            # the dense Q4_K_M rule that typed the body (DENSE_FIXED or CONV_HEURISTIC), None
+            # for a body the rung's share made: under it the base share below is measured off
+            # the final map and is not held at rung_share
+            "dense_rule": dense,
+            # what DENSE_FIXED typed (fixed_kinds), None under anything else
+            "dense_kinds": dense_kinds,
             "body_base_share": round(base_share, 3) if bb else None,
             "body_bpw": round(8.0 * body_bytes / body_params, 3) if (bb and body_params) else None,
             "body_bpw_heuristic": round(8.0 * body_ref / body_params, 3) if body_params else None,

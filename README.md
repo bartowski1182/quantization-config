@@ -18,8 +18,7 @@ first and arrive here as the next snapshot.
 - `dryrun.py`: the `llama-quantize --dry-run` argv and its output parser, which also
   reads the model's `general.architecture` out of the same output
 - `generate.py`: pins, the embedding rule, the body solve, the gate/up back fill, the bf16
-  hyper-connection lines, the map
-  text and metadata
+  hyper-connection lines, the dense `Q4_K_M` rule, the map text and metadata
 - `solver.py`: the type search under a base-share floor and the block/type tables
 - `shape.py`: a body-shape key over a model's tensor list
 - `prior.json`: the frozen cross-model prior the solve is calibrated on
@@ -104,9 +103,10 @@ one at or under 3 % of the file: it goes one step above the type the embedding r
 (`token_embd` at `q3_k` and `output` at `q5_k` when the two are separate). `MOE_RUNGS` in
 `generate.py` holds it.
 
-Two kinds of map may not hold their rung's share: `IQ2_M` and `IQ2_S` on a mixture-of-experts
-model whose architecture is `qwen35moe` or `qwen4exp`, and `Q5_K_M`, `Q6_K_S`, `Q6_K` and
-`Q6_K_L` on a model with the hyper-connection mixers described below. At `IQ2_M` and `IQ2_S` a pass over the finished solve, the
+Three kinds of map may not hold their rung's share: `IQ2_M` and `IQ2_S` on a mixture-of-experts
+model whose architecture is `qwen35moe` or `qwen4exp`; `Q5_K_M`, `Q6_K_S`, `Q6_K` and
+`Q6_K_L` on a model with the hyper-connection mixers described below; and `Q4_K_M` on a dense
+model, also below. At `IQ2_M` and `IQ2_S` a pass over the finished solve, the
 gate/up back fill, takes the bytes the solve put above the base type on the routed
 `ffn_gate_exps` / `ffn_up_exps`, sets those tensors to the base type and re-spends the
 bytes one IQ type up (`iq2_s` to `iq3_xxs`), a layer's gate and up together, from the
@@ -135,6 +135,25 @@ types it gave them; counted at bf16 the recorded
 0.90, and `Q6_K_L` 0.49957, recorded as 0.5, against 0.50). Every other map carries
 `hc_bf16` as `{}`.
 
+At `Q4_K_M` a dense model (no mixture of experts, no `ssm_*` tensors) without a per-layer
+embedding table is typed by rule, over the finished solve. There are two rules, and
+`dense_rule` in the record names the one that made the map, as the `variant` label does:
+
+- `dense-by-kind`: every `ffn_down`, `attn_output`, `attn_k` and `attn_v` the solve placed
+  goes to `q5_k`, and every `ffn_up`, `ffn_gate` and `attn_q` to `q4_k`. The kinds are matched
+  by their whole name, so a fused `attn_qkv` is not one of them; any other tensor keeps the
+  type the solve or the embedding rule gave it. `dense_kinds` lists the kinds the rule typed,
+  each with its `type`, how many `tensors` carry it by the rule and how many `other` tensors
+  of the kind do not. A model where the rule types nothing keeps the solved map.
+- `conv-heuristic`, on a model with `blk.N.shortconv.*` tensors: every tensor that is not
+  pinned, the embeddings included, carries the type the `Q4_K_M` dry run gave it, which is the
+  type the built-in heuristic picks. `dense_kinds` is null here.
+
+Pinned tensors keep their pin under both. `rung_share` stays 0.70, and `body_base_share` and
+`body_bpw` are measured off the final map: 0.545, 0.583 and 0.56 on the three models
+`dense-by-kind` was measured with. Every other map carries `dense_rule` and `dense_kinds` as
+null. `DENSE_FIXED_TYPES` in `generate.py` holds the types.
+
 The `--tensor-type-file` goes last on the command line, after any `--tensor-type`, so
 those earlier rules win where they overlap. There are no
 `--output-tensor-type` or `--token-embedding-type` flags under a map: the map places the
@@ -158,6 +177,6 @@ next to the GGUF, and the release README links them.
 
 ## This export
 
-Generator key: 8667991aaa471cd0
+Generator key: 17be856fe6232fca
 
 The method write-up is linked from every release's README.
