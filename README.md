@@ -177,6 +177,6 @@ next to the GGUF, and the release README links them.
 
 ## This export
 
-Generator key: 17be856fe6232fca
+Generator key: ada24e843fb35604
 
 The method write-up is linked from every release's README.

@@ -183,7 +183,7 @@ EXPERT_KIND = re.compile(r"ffn_(down|gate|up|gate_up)_exps$")
 # too and is left out on purpose, its capped map being worse for its size than its neighbours'.
 # Every other ftype is uncapped (EXPERT_OFF: no notch cut, no expert share)
 EXPERT_CAP: dict[str, tuple[int, float]] = {
-    "q3_k_m": (1, 0.90), "q4_k_m": (1, 0.90), "q5_k_m": (1, 0.90), "iq4_nl": (1, 0.90),
+    "q3_k_m": (1, 0.90), "q4_k_m": (1, 0.80), "q5_k_m": (1, 0.90), "iq4_nl": (1, 0.90),
     "q3_k_l": (1, 0.70), "iq3_m": (1, 0.70), "q4_k_l": (1, 0.70),
 }
 EXPERT_OFF: tuple[int, float | None] = (0, None)
