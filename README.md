@@ -78,6 +78,11 @@ The service does this per quant:
    `<file>.tensor-types.txt`; `result.info` is the record written as
    `<file>.layout.json`, including `generator_key`, `quantize_ftype`,
    `llama_cpp_version` and `gguf_arch`, the architecture the map was built with.
+   A record whose `share_overrides` is not null is of a map that shares other than the
+   defaults changed, and where `share` is listed its `rung_share` is the share it was
+   solved for, not the rung's own: pass each listed `used` value as the keyword of the same name (`share` is
+   the body's minimum share at the base type, `expert_share` the routed experts') to
+   get that map again.
 6. The quantize run:
 
 ```
@@ -103,7 +108,8 @@ one at or under 3 % of the file: it goes one step above the type the embedding r
 (`token_embd` at `q3_k` and `output` at `q5_k` when the two are separate). `MOE_RUNGS` in
 `generate.py` holds it.
 
-Three kinds of map may not hold their rung's share: `IQ2_M` and `IQ2_S` on a mixture-of-experts
+`rung_share` in the record is the share the solve was given: the rung's, or the one set in
+its place (`share_overrides`, step 5). Three kinds of map may not hold it: `IQ2_M` and `IQ2_S` on a mixture-of-experts
 model whose architecture is `qwen35moe` or `qwen4exp`; `Q5_K_M`, `Q6_K_S`, `Q6_K` and
 `Q6_K_L` on a model with the hyper-connection mixers described below; and `Q4_K_M` on a dense
 model, also below. At `IQ2_M` and `IQ2_S` a pass over the finished solve, the
@@ -113,7 +119,7 @@ bytes one IQ type up (`iq2_s` to `iq3_xxs`), a layer's gate and up together, fro
 last layer backwards, stopping at the first layer that does not fit, so the file never
 grows. The record says so: `gateup_back` holds the lift type, the budget, the bytes spent
 and the lifted layers, `body_base_share` and `expert_base_share` are measured off the
-final map and not held at `rung_share`, which stays the rung's share (below it on every
+final map and not held at `rung_share`, which stays the share the solve was given (below it on every
 map the rule was measured with: `IQ2_M` 0.631 on Qwen4-35B-A3B and 0.615 on Qwen3.6-35B-A3B,
 `IQ2_S` 0.841 on the latter), and the `variant` label carries `B<N>` for N lifted layers. Every other map
 carries `gateup_back` as null.
@@ -129,7 +135,7 @@ counts them at bf16 in `file_bytes_pred`, and measures `body_base_share` and `bo
 over the whole solved body as before — those of these tensors the solve placed at bf16 and
 so off the base type (`hc_bf16_in_body` counts them), a pinned one (a shape pin or a tensor
 without imatrix data) in neither figure, as no pinned tensor is; `body_bpw_heuristic` stays
-the heuristic's own file. The solve still holds the rung's share with these tensors at the
+the heuristic's own file. The solve still holds `rung_share` with these tensors at the
 types it gave them; counted at bf16 the recorded
 `body_base_share` can read under `rung_share` (on Qwen4-35B-A3B: `Q6_K_S` 0.894 against
 0.90, and `Q6_K_L` 0.49957, recorded as 0.5, against 0.50). Every other map carries
@@ -149,7 +155,8 @@ embedding table is typed by rule, over the finished solve. There are two rules, 
   pinned, the embeddings included, carries the type the `Q4_K_M` dry run gave it, which is the
   type the built-in heuristic picks. `dense_kinds` is null here.
 
-Pinned tensors keep their pin under both. `rung_share` stays 0.70, and `body_base_share` and
+Pinned tensors keep their pin under both. `rung_share` stays the share the solve was
+given (0.70 unless another was set and changed the map), and `body_base_share` and
 `body_bpw` are measured off the final map: 0.545, 0.583 and 0.56 on the three models
 `dense-by-kind` was measured with. Every other map carries `dense_rule` and `dense_kinds` as
 null. `DENSE_FIXED_TYPES` in `generate.py` holds the types.
@@ -177,6 +184,6 @@ next to the GGUF, and the release README links them.
 
 ## This export
 
-Generator key: ada24e843fb35604
+Generator key: c70561cb454a2280
 
 The method write-up is linked from every release's README.

@@ -43,6 +43,10 @@ the imatrix's tensor list, this module produces the text of one llama-quantize
     every `*_shexp` is skeleton) may rise at most N types above the base type, and a
     minimum share of the routed experts' bytes stays at the base type beside the
     tier's whole-body share, in both passes of the solve.
+  * both shares are defaults: a caller may give build_map a body share and an expert
+    share of its own for one map, every other rule as it is. Where that changes the map
+    the record lists each that is not the default's beside it (`share_overrides`); where
+    it does not, the map is the default one and recorded as it.
   * the gate/up back fill, a pass over the finished solve on a MoE body of a listed
     GGUF architecture at a listed ftype (GATEUP_BACK_ARCHS / GATEUP_BACK_FTYPES — IQ2_M
     and IQ2_S on qwen35moe and qwen4exp): the bytes the solve put above the base type on
@@ -688,8 +692,15 @@ def natural(name):
     return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
 
 
+def share_label(share: float) -> str:
+    """a share as the variant label prints it: two decimals, or exactly where two would
+    round it."""
+    return f"{share:.2f}" if round(share, 2) == share else str(share)
+
+
 def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
               model: str | None = None, imatrix: str | None = None,
+              share: float | None = None,
               expert_notches: int | _FromTable = FROM_TABLE,
               expert_share: float | None | _FromTable = FROM_TABLE,
               architecture: str | None = None) -> MapResult:
@@ -700,10 +711,15 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     command line, so a shape-pinned tensor carries the heuristic's fallback type.
     An `_L` ftype is just another rung: tier L of its base type, its embeddings
     placed by the same share rule as every other rung. `model` and `imatrix` are
-    recorded in the metadata only. `expert_notches` / `expert_share` are the
-    expert cap's two knobs, each left unset meaning what EXPERT_CAP holds for the
-    ftype; production never passes them. A test or a preview passes them to build
-    any other map — `expert_notches=0, expert_share=None` is the uncapped one.
+    recorded in the metadata only. `share` is the minimum share of body bytes
+    held at the base type, None meaning the rung's (rung_of). `expert_notches` /
+    `expert_share` are the expert cap's two knobs, each left unset meaning what
+    EXPERT_CAP holds for the ftype; `expert_notches=0, expert_share=None` is the
+    uncapped map. Production passes `share` and `expert_share` for a size whose
+    request sets them and never `expert_notches`; the record's `share_overrides`
+    names each of the two whose value in the map is not the default's. Shares that
+    leave the text byte for byte what the defaults give return the default build,
+    record and label included, unless `expert_notches` is given too.
     `architecture` is the model's GGUF `general.architecture`; the gate/up back
     fill (GATEUP_BACK_ARCHS) reads it, and None leaves the map as it was.
     """
@@ -712,6 +728,7 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         raise LayoutError(f"unsupported ftype {ftype} (legacy/near-lossless types stay on the built-in "
                           f"heuristic): choose from {', '.join(FTYPES)}")
     table_notches, table_share = expert_cap_of(ft)
+    shares_alone = isinstance(expert_notches, _FromTable)
     if isinstance(expert_notches, _FromTable):
         expert_notches = table_notches
     if isinstance(expert_share, _FromTable):
@@ -720,11 +737,14 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         raise LayoutError(f"expert_notches must be >= 0, got {expert_notches}")
     if expert_share is not None and not 0.0 < expert_share <= 1.0:
         raise LayoutError(f"expert_share must be in (0, 1], got {expert_share}")
+    if share is not None and not 0.0 < share <= 1.0:
+        raise LayoutError(f"share must be in (0, 1], got {share}")
     if prior is None:
         prior = load_prior()
     pr, kind_prior, r = prior.prior, prior.kind_prior, prior.r
     fam = FTYPES[ft][1]
     pin_res = [re.compile(p) for p in pins.patterns]
+    given_inv = inv
     inv = annotate([dict(t) for t in inv], pin_res)
     inv_type = {t["name"]: t["type"] for t in inv}
     # class-B pattern -> the fallback type this ftype's dry run assigned, but for the
@@ -744,7 +764,8 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
         if shape_type[p] != inv_type[name]:
             pin_why[p] += f", {shape_type[p]} by the per-layer table rule"
     arch = classify(inv)
-    base, rung_share, embd_lo = rung_of(ft, arch)
+    base, default_share, embd_lo = rung_of(ft, arch)
+    rung_share = default_share if share is None else share
     tied = not any(t["name"] == "output.weight" for t in inv)
     per_layer = any(t["name"] == "per_layer_token_embd.weight" for t in inv)
     if arch == "dense" and not per_layer:
@@ -790,21 +811,21 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     embd_choice, embd_shares = {}, {}
     for t in inv:
         if t["name"] in EMBD and t["quant"] and not t["pinned"]:
-            share = t["bytes"] / file_bytes_heur
+            file_share = t["bytes"] / file_bytes_heur
             # value per overall bit: a table that is a small share of the file is cheap
             # to keep at q8_0 (where the rung keeps any there), one that dominates it stays on
             # the target-based rule
             base_ty = rule_type(t)
-            ty = "q8_0" if share <= embd_lo else (base_ty if share >= EMBD_HI else notch_up(base_ty))
+            ty = "q8_0" if file_share <= embd_lo else (base_ty if file_share >= EMBD_HI else notch_up(base_ty))
             # at the Q4 rungs and above the middle band's notch is a ceiling, not a raise:
             # the tensor never gets more bits per weight than the heuristic's own type for it
-            if (embd_lo < share < EMBD_HI and cap_ftype
+            if (embd_lo < file_share < EMBD_HI and cap_ftype
                     and bits_per_weight(ty) > bits_per_weight(t["type"])):
                 ty = t["type"]
             if ty not in NO_IMATRIX_OK:
                 ty = "q4_k"
             embd_choice[t["name"]] = ty
-            embd_shares[t["name"]] = {"share": round(share, 4), "type": ty}
+            embd_shares[t["name"]] = {"share": round(file_share, 4), "type": ty}
     # a shape-incompatible embedding is pinned, not chosen by the rule; it is still an embedding
     # for the record's purposes, at the type its pin line carries
     embd_meta = dict(embd_choice)
@@ -991,12 +1012,31 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
     # expert, and anywhere else the map is the uncapped one and says so, whatever was asked
     if not (expert_cap and expert_names):
         expert_notches, expert_share = EXPERT_OFF
+        table_share = None
+    # the shares this map was built with that are not the defaults for its ftype and body: a
+    # share asked for at its default, or an expert share where the cap does not act, is none
+    share_overrides = {
+        knob: {"default": default, "used": used}
+        for knob, default, used in (("share", default_share, rung_share),
+                                    ("expert_share", table_share, expert_share))
+        if used != default
+    } or None
+    text = "\n".join(lines) + "\n"
+    if share_overrides and shares_alone:
+        # a map that comes out as the one the defaults give is that map, whatever shares were
+        # asked: its record is the default build's whole, so nothing reads a default file as
+        # hand-set. A caller that sets the notches too is asking about the knobs themselves
+        # and gets the record of what it asked
+        plain = build_map(ft, given_inv, pins, prior=prior, model=model, imatrix=imatrix,
+                          architecture=architecture)
+        if plain.text == text:
+            return plain
     # X<N> / x<F> carry the knobs applied, as the research label does; B<N> marks a map the
     # gate/up back fill changed, N its lifted layers, so it never reads as a plain share rung;
     # a body the dense Q4_K_M rule typed is labelled with the rule's own name
-    variant = dense or (f"shr{rung_share:.2f}"
+    variant = dense or (f"shr{share_label(rung_share)}"
                         + (f"X{expert_notches}" if expert_notches else "")
-                        + (f"x{expert_share:.2f}" if expert_share is not None else "")
+                        + (f"x{share_label(expert_share)}" if expert_share is not None else "")
                         + (f"B{len(back['layers'])}" if back else "")
                         + ("+crush" if auto_crush else ""))
     meta = {"model": model, "imatrix": imatrix, "ftype": ft.upper(), "base_type": base, "family": fam,
@@ -1016,9 +1056,12 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
                               + (HC_PINNED_NOTE if len(hc_solved) < len(hc) else "")},
             "expert_notches": expert_notches, "expert_share": expert_share,
             "expert_base_share": expert_base_share,
+            # None on the map the default shares give; rung_share and expert_share above
+            # are the shares used either way
+            "share_overrides": share_overrides,
             # the architecture the caller gave, and the back fill's record when it changed the
             # map: then the body's base share is measured off the final map and is no longer
-            # held at rung_share, the rung's share — below it on every measured map
+            # held at rung_share, the share the solve was given — below it on every measured map
             "gguf_arch": architecture,
             "gateup_back": back,
             # the hyper-connection tensors at bf16; a solved one is in the body's shares and
@@ -1041,4 +1084,4 @@ def build_map(ftype, inv, pins: Pins, *, prior: Prior | None = None,
             "histogram": {k: dict(sorted(v.items(), key=lambda x: -x[1])) for k, v in sorted(hist.items())},
             "prior": PRIOR_NAME, "pin_rule": "floor", "embd_cap": "heur", "generator": GENERATOR,
             "generator_key": generator_key()}
-    return MapResult(lines=lines, text="\n".join(lines) + "\n", info=meta, variant=variant)
+    return MapResult(lines=lines, text=text, info=meta, variant=variant)
